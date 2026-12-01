@@ -1,4 +1,4 @@
-"""Єдиний інтерфейс до мовної моделі: Gemini (безкоштовно) або Anthropic."""
+"""One interface to the language model: Gemini (free) or Anthropic."""
 
 import base64
 import json
@@ -9,19 +9,19 @@ import time
 DEFAULT_MODELS = {"gemini": "gemini-2.5-flash", "anthropic": "claude-haiku-5-5"}
 
 
-# Клієнти кешуємо: SDK закриває з'єднання, коли об'єкт клієнта прибирає
-# збирач сміття, тож створювати його на кожен запит не можна.
+# Clients are cached: the SDK closes the connection when the garbage collector
+# takes the client object away, so one cannot be made per request.
 _clients: dict[str, object] = {}
-# Модель, якою фактично скористалися, якщо вказаної в .env немає
+# The model actually used, when the one named in .env is unavailable
 _resolved: dict[str, str] = {}
 
 
 class LlmError(RuntimeError):
-    """Помилка виклику моделі з текстом, зрозумілим користувачу."""
+    """A model error carrying a message the user can understand."""
 
 
 def provider() -> str:
-    """Провайдер із .env; якщо не вказано — визначаємо за наявним ключем."""
+    """The provider from .env; if unset, worked out from the key that is present."""
     name = (os.getenv("COACH_PROVIDER") or "").strip().lower()
     if name:
         return name
@@ -33,7 +33,7 @@ def provider() -> str:
 
 
 def model_name() -> str:
-    """Модель із .env; якщо вона від іншого провайдера — беремо типову."""
+    """The model from .env; if it belongs to another provider, the default is used."""
     current, name = provider(), (os.getenv("COACH_MODEL") or "").strip()
     is_claude = name.lower().startswith("claude")
     if name and is_claude == (current == "anthropic"):
@@ -41,10 +41,10 @@ def model_name() -> str:
     return DEFAULT_MODELS.get(current, name)
 
 
-# ---------- Публічні функції ----------
+# ---------- Public functions ----------
 
 def chat_reply(system: str, history: list[dict]) -> str:
-    """history: [{"role": "user"|"assistant", "text": ...}] ⇒ відповідь моделі."""
+    """history: [{"role": "user"|"assistant", "text": ...}] ⇒ the model's reply."""
     name = provider()
     try:
         if name == "gemini":
@@ -58,8 +58,27 @@ def chat_reply(system: str, history: list[dict]) -> str:
     raise LlmError(f"Unknown provider “{name}”. Set gemini or anthropic in your .env file.")
 
 
+def agent_reply(system: str, history: list[dict], tools: list, max_calls: int = 20) -> str:
+    """Chat in which the model may call the given Python functions itself.
+
+    The SDK reads each function's signature and docstring, calls it when the
+    model asks for it, feeds the result back and continues — so there is no
+    loop to write here. max_calls is the ceiling for one turn: without it a
+    confused model can keep calling tools until the daily quota is gone.
+    """
+    name = provider()
+    if name != "gemini":
+        raise LlmError("The assistant needs Gemini. Set COACH_PROVIDER=gemini in your .env file.")
+    try:
+        return _gemini_agent(system, history, tools, max_calls)
+    except LlmError:
+        raise
+    except Exception as error:
+        raise LlmError(_friendly(error)) from error
+
+
 def generate_json(system: str, parts: list[dict], schema: dict, max_tokens: int = 32000) -> dict:
-    """parts: [{"text": ...}] або [{"mime": "image/png", "data": <base64>}] ⇒ відповідь за схемою."""
+    """parts: [{"text": ...}] or [{"mime": "image/png", "data": <base64>}] ⇒ an answer matching the schema."""
     name = provider()
     try:
         if name == "gemini":
@@ -74,7 +93,7 @@ def generate_json(system: str, parts: list[dict], schema: dict, max_tokens: int 
 
 
 def list_models() -> list[str]:
-    """Моделі, доступні для цього ключа (лише для Gemini)."""
+    """The models this key can use (Gemini only)."""
     if provider() != "gemini":
         return []
     try:
@@ -86,7 +105,7 @@ def list_models() -> list[str]:
 
 
 def best_model(names: list[str]) -> str:
-    """Найдоречніша модель зі списку."""
+    """The most suitable model in the list."""
     return _pick_model(names)
 
 
@@ -127,7 +146,7 @@ def _gemini_names(client) -> list[str]:
 
 
 def _rank(name: str):
-    """Чим більший ключ, тим краще модель підходить: flash, не lite, стабільна, новіша."""
+    """The higher the key, the better the fit: flash, not lite, stable, newer."""
     low = name.lower()
     if not low.startswith("gemini") or any(
             word in low for word in ("embedding", "aqa", "tts", "audio", "live", "image", "native")):
@@ -143,7 +162,7 @@ def _pick_model(names: list[str]) -> str:
     return max(ranked)[1] if ranked else ""
 
 
-BUSY_WAITS = (2, 5)  # паузи перед повторними спробами, якщо сервер перевантажений
+BUSY_WAITS = (2, 5)  # pauses before retrying when the service is overloaded
 
 
 def _is_missing(text: str) -> bool:
@@ -151,23 +170,23 @@ def _is_missing(text: str) -> bool:
 
 
 def _is_busy(text: str) -> bool:
-    """Тимчасовий збій на боці сервісу — має сенс повторити запит."""
+    """A temporary failure on the service side — worth retrying."""
     return any(word in text for word in
                ("503", "500", "unavailable", "overloaded", "high demand", "internal error"))
 
 
 def _available(client, exclude: list[str]) -> str:
-    """Найдоречніша доступна модель, окрім перелічених."""
+    """The most suitable available model, apart from the ones listed."""
     return _pick_model([n for n in _gemini_names(client) if n not in exclude])
 
 
 def _gemini_generate(contents, config):
-    """Запит до Gemini: добирає доступну модель і перечікує тимчасові збої."""
+    """A Gemini request: picks an available model and waits out temporary failures."""
     client = _gemini_client()
     wanted = model_name()
     model = _resolved.get(wanted, wanted)
-    tried = [model]              # моделі, які вже пробували в цьому запиті
-    waits = list(BUSY_WAITS)     # паузи, що лишилися для поточної моделі
+    tried = [model]              # models already tried in this request
+    waits = list(BUSY_WAITS)     # pauses left for the current model
 
     while True:
         try:
@@ -220,6 +239,27 @@ def _gemini_chat(system: str, history: list[dict]) -> str:
     if not text:
         raise LlmError("The model returned an empty reply. Please try again.")
     return text
+
+
+def _gemini_agent(system: str, history: list[dict], tools: list, max_calls: int) -> str:
+    from google.genai import types
+    contents = [types.Content(role=("model" if m["role"] == "assistant" else "user"),
+                              parts=[types.Part(text=m["text"])]) for m in history]
+    response = _gemini_generate(
+        contents,
+        types.GenerateContentConfig(
+            system_instruction=system,
+            tools=tools,
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(
+                maximum_remote_calls=max_calls),
+            max_output_tokens=2000,
+        ))
+    text = (response.text or "").strip()
+    if text:
+        return text
+    # The ceiling was reached mid-task: the last answer is a tool call, not words.
+    raise LlmError(f"The assistant used all {max_calls} tool calls for this message "
+                   "without finishing. Ask for a smaller batch.")
 
 
 def _gemini_json(system: str, parts: list[dict], schema: dict, max_tokens: int) -> dict:
@@ -290,10 +330,10 @@ def _anthropic_json(system: str, parts: list[dict], schema: dict, max_tokens: in
     return _parse_json("".join(b.text for b in response.content if b.type == "text"))
 
 
-# ---------- Спільне ----------
+# ---------- Shared ----------
 
 def _parse_json(text: str) -> dict:
-    """Беремо JSON із відповіді, навіть якщо він загорнутий у ```json ... ```."""
+    """Take the JSON out of the reply, even when wrapped in ```json ... ```."""
     start, end = text.find("{"), text.rfind("}")
     if start == -1 or end <= start:
         raise LlmError("The model did not reply in JSON. Please try again.")

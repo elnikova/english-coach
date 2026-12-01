@@ -1,0 +1,67 @@
+{
+  "_note": "English Coach: plain JavaScript with an h() helper and ordinary HTML, no component library. The checks look for the patterns of this code.",
+  "include": [
+    "web/index.html",
+    "web/app.js",
+    "web.py"
+  ],
+  "exclude": [
+    "web/sw.js",
+    "tests.py"
+  ],
+  "checks": {
+    "nativeDialog": {
+      "behave": "dialog.confirm / action.destructive",
+      "pattern": "(?<![\\w.$])(?:confirm|alert)\\s*\\(",
+      "skip": [
+        "web.py"
+      ],
+      "fix": "A dialog of our own: the heading is a question naming the object, the body the consequence with counts and names. Better still — delete at once and offer Undo"
+    },
+    "destructiveWithoutUndo": {
+      "behave": "action.destructive",
+      "pattern": "^(?!.*const res).*method:\\s*['\\\"]DELETE['\\\"]",
+      "fix": "A deletion whose result is thrown away, so there is no key for Undo. The sites that have it take the answer into const res and pass res.undo to showUndo()"
+    },
+    "placeholderAsLabel": {
+      "behave": "ui-ux-form: a visible label",
+      "pattern": "h\\('(?:input|textarea)',\\s*\\{(?=(?:[^}]){0,400}placeholder)(?!(?:[^}]){0,400}aria-label)",
+      "fix": "A placeholder disappears as you type and is not a label. In the markup labels are checked by eye (<label for>); here by the presence of aria-label in the h() call",
+      "skip": [
+        "web/index.html"
+      ],
+      "multiline": true
+    },
+    "busyTextWithoutLiveRegion": {
+      "behave": "passive.status",
+      "pattern": "const status = h\\('span',\\s*\\{(?![^}]*role)",
+      "fix": "The node that “Saving…” → “Saved” is written into has to be role=\"status\" aria-live=\"polite\", or the change is never announced"
+    },
+    "swallowedError": {
+      "behave": "passive.error",
+      "pattern": "^(?!.*localStorage).*catch\\s*\\([^)]*\\)\\s*\\{\\s*\\}",
+      "fix": "An error swallowed in silence. Lines with localStorage do not count: silence is legitimate there — in private mode the storage throws, and that must not break the page"
+    },
+    "bareActionLabel": {
+      "behave": "action.primary",
+      "pattern": "(?:>\\s*(?:OK|Ok|Yes|No|Done)\\s*<|['\"](?:OK|Ok|Yes|No|Done)['\"]\\s*\\))",
+      "fix": "Verb plus object (“Save changes”), so the button reads without its heading"
+    },
+    "rawServerError": {
+      "behave": "page.error",
+      "pattern": "textContent\\s*=\\s*[^;]*\\berr(?:or)?\\.message",
+      "fix": "The exception text as the whole message. We count the places where it is built (one helper plus four copies), not every call. Say what happened and what to do next"
+    },
+    "navWithoutRouting": {
+      "behave": "ui-ux-tabs: the view in the address",
+      "pattern": "addEventListener\\('click'[^)]*activate\\(",
+      "fix": "Moving between views has to go through openView() so the address changes; activate() on its own breaks the back button and links to a view"
+    },
+    "titleOnlyHint": {
+      "behave": "action.label / a hint reachable by touch",
+      "pattern": "h\\('button',\\s*\\{(?=(?:[^}]){0,400}\\btitle:)(?!(?:[^}]){0,400}aria-label)",
+      "fix": "Anything that lives only in title is out of reach on a phone — there is no hover there — and screen readers do not read title either. If it is a label, use aria-label; if it is content (a translation, an explanation), show it in the markup",
+      "multiline": true
+    }
+  }
+}

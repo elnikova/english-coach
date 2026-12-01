@@ -1,4 +1,4 @@
-"""Тьютор: перетворює текст, фото чи файли на урок (теорія, вправи, слова)."""
+"""The tutor: turns text, photos or files into a lesson (theory, practice, words)."""
 
 import base64
 import copy
@@ -95,7 +95,7 @@ ITEM_SCHEMA = {
         "translation_uk": {"type": "string"},
         "definition_en": {"type": "string"},
         "level": {"type": "string", "enum": LEVELS},
-        "category": {"type": "string"},  # перелік підставляємо під час запиту
+        "category": {"type": "string"},  # the list is substituted at request time
         "examples": {"type": "array", "items": EXAMPLE_SCHEMA},
         "synonyms": {
             "type": "array",
@@ -199,7 +199,7 @@ LESSON_SCHEMA = {
 
 
 def categories() -> list[str]:
-    """Список категорій із бази; якщо база ще порожня — типові."""
+    """The categories from the database, or the defaults while it is still empty."""
     try:
         return category_names() or list(DEFAULT_CATEGORIES)
     except Exception:
@@ -207,14 +207,14 @@ def categories() -> list[str]:
 
 
 def lesson_schema() -> dict:
-    """Схема уроку з актуальним переліком категорій."""
+    """The lesson schema with the current list of categories."""
     schema = copy.deepcopy(LESSON_SCHEMA)
     schema["properties"]["items"]["items"]["properties"]["category"]["enum"] = categories()
     return schema
 
 
 def detect_kind(file: dict) -> str:
-    """image | pdf | file (текстовий)."""
+    """image | pdf | file (plain text)."""
     mime = (file.get("type") or "").lower()
     name = (file.get("name") or "").lower()
     if mime in IMAGE_TYPES:
@@ -227,7 +227,7 @@ def detect_kind(file: dict) -> str:
 
 
 def build_lesson(text: str = "", files: list[dict] | None = None, max_items: int = 10) -> dict:
-    """Надсилає джерело (текст і/або кілька файлів) моделі й повертає урок."""
+    """Send the source — text and/or several files — to the model and return a lesson."""
     parts: list[dict] = []
     for file in files or []:
         kind = detect_kind(file)
@@ -251,7 +251,7 @@ def build_lesson(text: str = "", files: list[dict] | None = None, max_items: int
     schema = lesson_schema()
     lesson = generate_json(TUTOR_PROMPT, parts, schema)
     if not _has_content(lesson):
-        lesson = generate_json(TUTOR_PROMPT, parts, schema)  # одна повторна спроба
+        lesson = generate_json(TUTOR_PROMPT, parts, schema)  # one retry
     if not _has_content(lesson):
         raise LlmError("The model did not return a lesson. Please try again.")
     return _clean(lesson)
@@ -282,15 +282,15 @@ You create one English vocabulary card for a Ukrainian-speaking software develop
 
 
 def card_schema() -> dict:
-    """Схема однієї картки — набагато менша за схему цілого уроку."""
+    """The schema for a single card — much smaller than a whole lesson."""
     schema = copy.deepcopy(ITEM_SCHEMA)
     schema["properties"]["category"]["enum"] = categories()
     return schema
 
 
 def build_card(term: str, hint: str = "") -> dict | None:
-    """Картка для одного слова чи фрази. hint — значення, в якому слово
-    трапилося: підказує моделі потрібний відтінок, коли їх кілька."""
+    """A card for one word or phrase. hint is the sense the word appeared in:
+    it tells the model which shade of meaning to take when there are several."""
     request = f"Make a card for: {term}"
     if hint:
         request += f"\nIn the text it meant: {hint[:200]}. Keep that meaning."
@@ -307,7 +307,7 @@ def _dicts(value) -> list[dict]:
 
 
 def _clean(lesson: dict) -> dict:
-    """Підстраховка: приводимо відповідь моделі до очікуваної форми."""
+    """A safety net: bring the model's answer into the shape we expect."""
     lesson.setdefault("title", "Lesson")
     lesson.setdefault("topic_type", "general")
     lesson.setdefault("summary_uk", "")
@@ -385,7 +385,7 @@ def _clean(lesson: dict) -> dict:
         items.append(item)
     lesson["items"] = items
     if lesson.get("level") not in LEVELS:
-        # Якщо модель не вказала рівень уроку, беремо найчастіший рівень серед слів
+        # If the model gave no level for the lesson, take the commonest one among the words
         levels = [item["level"] for item in items]
         lesson["level"] = max(set(levels), key=levels.count) if levels else "B1"
     if lesson.get("lesson_type") not in ("grammar", "vocabulary"):

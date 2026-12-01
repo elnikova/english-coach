@@ -1,4 +1,4 @@
-"""Показує моделі, доступні для вашого ключа. Запуск: python models.py"""
+"""Show the models your key can use. Run it with: python models.py"""
 
 from dotenv import load_dotenv
 
@@ -7,16 +7,16 @@ load_dotenv()
 from coach.llm import LlmError, best_model, list_models, model_name, provider  # noqa: E402
 
 if __name__ == "__main__":
-    print(f"Провайдер: {provider()}   Поточна модель: {model_name()}\n")
+    print(f"Provider: {provider()}   Current model: {model_name()}\n")
     try:
         names = list_models()
     except LlmError as error:
-        print(f"Помилка: {error}")
+        print(f"Error: {error}")
     else:
         if not names:
-            print("Список моделей доступний лише для Gemini.")
+            print("The model list is available for Gemini only.")
         best = best_model(names)
         for name in names:
-            print("  ", name, "  ← рекомендована" if name == best else "")
+            print("  ", name, "  ← recommended" if name == best else "")
         if best:
-            print(f"\nВпишіть у файл .env:  COACH_MODEL={best}")
+            print(f"\nPut this in your .env file:  COACH_MODEL={best}")

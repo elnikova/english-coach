@@ -25,6 +25,7 @@ load_dotenv()
 from coach import db  # noqa: E402
 from coach.agent import EnglishCoach  # noqa: E402
 from coach.assistant import Assistant  # noqa: E402
+from coach.filler import filler  # noqa: E402
 from coach.quiz import build_quiz  # noqa: E402
 from coach.tutor import LEVELS, build_card, build_lesson, categories, detect_kind  # noqa: E402
 
@@ -429,6 +430,29 @@ def undo(data):
     return {"ok": True, "kind": kind}
 
 
+def complete_state(_=None):
+    return filler.state()
+
+
+def complete_run(data):
+    """Start or stop the background job that fills out short cards."""
+    if str(data.get("action")) == "stop":
+        filler.stop()
+        return filler.state()
+    if not filler.start():
+        return {**filler.state(), "started": False}
+    return {**filler.state(), "started": True}
+
+
+def import_file(data):
+    """Read an export back in. It only adds — nothing is overwritten."""
+    try:
+        counts = db.import_all(data.get("file") if isinstance(data.get("file"), dict) else data)
+    except ValueError as error:
+        raise ApiError(400, str(error)) from None
+    return {"ok": True, **counts}
+
+
 def review_resume_all(_=None):
     """Bring every postponed card back into today's queue."""
     return {"ok": True, "resumed": db.resume_all()}
@@ -445,6 +469,7 @@ def stats(_=None):
         "study": db.query("SELECT COUNT(*) AS n FROM words WHERE learned = 0")[0]["n"],
         "favorites": db.query("SELECT COUNT(*) AS n FROM words WHERE favorite = 1 AND learned = 0")[0]["n"],
         "learned": db.query("SELECT COUNT(*) AS n FROM words WHERE learned = 1")[0]["n"],
+        "incomplete": db.incomplete_count(),
         "today": db.today_progress(),
         "categories": categories(),
         "collections": db.list_collections(),
@@ -604,15 +629,22 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/review":
             # collection — a collection id or a deck: favorites / learned / study
             scope = params.get("collection") or ""
+            # One evening's deck. 0 or nothing means everything, as before.
+            size = params.get("size") or ""
+            limit = int(size) if size.isdigit() and int(size) > 0 else None
+            full = params.get("complete") == "1"
             if scope == "favorites":
                 return {"words": db.favorite_words()}
             if scope == "learned":
                 return {"words": db.learned_words()}
             if scope == "study":
-                return {"words": db.study_words()}
-            return {"words": db.due_words(int(scope) if scope.isdigit() else None)}
+                return {"words": db.study_words(limit, full)}
+            return {"words": db.due_words(int(scope) if scope.isdigit() else None, limit, full),
+                    "due_total": db.due_count()}
         if path == "/api/quiz":
             return quiz(params)
+        if path == "/api/complete":
+            return complete_state()
         raise ApiError(404, "Not found")
 
     def _post(self, path, data):
@@ -625,6 +657,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/categories": category_create,
             "/api/collections": collection_create,
             "/api/review/resume-all": review_resume_all,
+            "/api/complete": complete_run,
+            "/api/import": import_file,
             "/api/undo": undo,
             "/api/assistant": assistant_send,
             "/api/assistant/confirm": assistant_confirm,

@@ -64,6 +64,11 @@
      sidebar is a strip, so there it becomes a sheet under the strip. */
   .diag { margin: 8px 12px 0; background: var(--panel); border: 1px solid var(--line);
           border-radius: 12px; padding: 10px 12px; font-size: 12.5px; }
+.card.fill { margin-top: 16px; padding: 12px 16px; border-left: 3px solid var(--accent); }
+  .card.fill #w-fill-note { margin-top: 4px; }
+  .fgroup.check { gap: 6px; }
+  .fgroup.check input { width: 17px; height: 17px; accent-color: var(--accent); }
+
   .diag-row { display: flex; justify-content: space-between; align-items: center;
               gap: 14px; padding: 3px 0; }
   .seg.sm button { padding: 3px 10px; font-size: 12px; }

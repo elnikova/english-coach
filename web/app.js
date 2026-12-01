@@ -158,13 +158,28 @@ if (canSpeak) {
     synth.addEventListener('voiceschanged', () => {});
   } catch (e) { /* the list arrives later, or never */ }
 }
+function stopSpeaking() {
+  // A browser that cannot speak also cannot stop: nothing to report either way.
+  try { if (canSpeak) synth.cancel(); } catch (e) { /* the engine is already gone */ }
+}
 function safeVoices() {
   try { return (canSpeak && synth.getVoices()) || []; } catch (e) { return []; }
+}
+/* Which English to speak. It belongs to the device, not to the vocabulary:
+   the voices installed on a phone and on a laptop are different sets, so the
+   choice is kept in this browser and the other accent is still used as a
+   fallback when the wanted one is not installed. */
+let accent = 'en-us';
+try { if (localStorage.getItem('coach-accent') === 'en-gb') accent = 'en-gb'; } catch (e) {}
+function setAccent(code) {
+  accent = code === 'en-gb' ? 'en-gb' : 'en-us';
+  try { localStorage.setItem('coach-accent', accent); } catch (e) {}
 }
 function englishVoice() {
   const voices = safeVoices();
   const en = (code) => voices.find((v) => (v.lang || '').replace('_', '-').toLowerCase().startsWith(code));
-  return en('en-gb') || en('en-us') || en('en') || null;
+  const other = accent === 'en-us' ? 'en-gb' : 'en-us';
+  return en(accent) || en(other) || en('en') || null;
 }
 function speak(text, button) {
   if (!text) return;
@@ -1687,7 +1702,7 @@ const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 let recognition = null, listening = false;
 function micStart() {
   if (chatBusy) return;
-  if (canSpeak) try { synth.cancel(); } catch (e) {}
+  stopSpeaking();
   recognition = new Recognition();
   recognition.lang = 'en-GB'; recognition.interimResults = true; recognition.continuous = false;
   const before = $('chat-input').value.trim();
@@ -1718,7 +1733,7 @@ if (Recognition) {
 try { $('chat-voice').checked = localStorage.getItem('voice') === '1'; } catch (e) {}
 $('chat-voice').addEventListener('change', (e) => {
   try { localStorage.setItem('voice', e.target.checked ? '1' : '0'); } catch (err) {}
-  if (!e.target.checked && canSpeak) try { synth.cancel(); } catch (e) {}
+  if (!e.target.checked) stopSpeaking();
 });
 
 // ---------- Offline ----------
@@ -1789,6 +1804,39 @@ async function drawDiagnostics() {
     box.appendChild(h('div', {class: 'diag-row'},
       h('span', {class: 'muted'}, name), h('span', {}, value)));
   }
+  box.appendChild(accentRow(english));
+}
+
+/* The accent lives here because it is a property of this device: which
+   voices exist differs between a phone and a laptop. Choosing one speaks a
+   word that sounds different on each side, so the choice can be heard. */
+function accentRow(english) {
+  const has = (code) => english.some((v) => (v.lang || '').replace('_', '-').toLowerCase().startsWith(code));
+  const seg = h('div', {class: 'seg sm'});
+  const note = h('div', {class: 'muted small'});
+  // Said in writing, not in a title: a hint only a mouse can reach is no hint
+  const tellIfMissing = () => {
+    const other = accent === 'en-us' ? 'British' : 'American';
+    note.textContent = (canSpeak && english.length && !has(accent))
+      ? 'No such voice on this device — ' + other.toLowerCase() + ' is used instead' : '';
+  };
+  for (const [code, label] of [['en-us', 'American'], ['en-gb', 'British']]) {
+    const button = h('button', {type: 'button',
+      class: accent === code ? 'on' : '', 'aria-pressed': accent === code ? 'true' : 'false',
+      onclick: () => {
+        setAccent(code);
+        for (const other of seg.children) {
+          const on = other === button;
+          other.classList.toggle('on', on);
+          other.setAttribute('aria-pressed', on ? 'true' : 'false');
+        }
+        tellIfMissing();
+        speak('water');   // short, and plainly different in the two accents
+      }}, label);
+    seg.appendChild(button);
+  }
+  tellIfMissing();
+  return h('div', {class: 'diag-row stack'}, h('span', {class: 'muted'}, 'Accent'), seg, note);
 }
 $('diag-toggle').onclick = async () => {
   const box = $('diag');

@@ -1,0 +1,1915 @@
+// ---------- Helpers ----------
+const $ = (id) => document.getElementById(id);
+function h(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (key === 'class') node.className = value;
+    else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else if (value === true) node.setAttribute(key, '');
+    else if (value !== false && value != null) node.setAttribute(key, value);
+  }
+  // 0 is dropped too: it comes out of expressions like w.learned && h(...)
+  for (const child of children.flat())
+    if (child != null && child !== false && child !== '' && child !== 0) node.append(child);
+  return node;
+}
+/* Changes made while the laptop was out of reach. They sit in the phone's
+   browser until the app answers again, then go out one by one. */
+const QUEUE_KEY = 'coach-pending';
+let staleData = false;          // the latest data came from the cache, not the laptop
+function pending() {
+  try { return JSON.parse(localStorage.getItem(QUEUE_KEY) || '[]'); } catch (e) { return []; }
+}
+function savePending(list) {
+  try { localStorage.setItem(QUEUE_KEY, JSON.stringify(list)); } catch (e) { /* private mode */ }
+}
+function queueChange(path, options) {
+  const list = pending();
+  list.push({path, method: options.method || 'POST', body: options.body || null});
+  savePending(list);
+  showOffline();
+}
+async function flushPending() {
+  const list = pending();
+  if (!list.length) return;
+  const left = [], failed = [];
+  for (const item of list) {
+    try {
+      const res = await fetch(item.path, {
+        method: item.method,
+        headers: item.body ? {'Content-Type': 'application/json'} : undefined,
+        body: item.body ? JSON.stringify(item.body) : undefined,
+      });
+      // 5xx is the server's fault, so try again later. 4xx means this change
+      // no longer makes sense (the word is gone, the collection does not exist):
+      // drop it from the queue, but do not pretend it went through.
+      if (res.status >= 500) left.push(item);
+      else if (!res.ok) failed.push(item);
+    } catch (e) { left.push(item); }   // still no connection — keep it for later
+  }
+  savePending(left);
+  showOffline();
+  if (failed.length) {
+    const box = $('offline');
+    box.hidden = false;
+    box.textContent = `${failed.length} ${failed.length === 1 ? 'change' : 'changes'}`
+      + ' could not be saved — open the card and check it.';
+  }
+}
+
+async function api(path, options = {}) {
+  const method = options.method || (options.body ? 'POST' : 'GET');
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: options.body ? {'Content-Type': 'application/json'} : undefined,
+      body: options.body ? JSON.stringify(options.body) : undefined,
+    });
+  } catch (error) {
+    // The service worker handles reads offline; only changes reach this point
+    if (method === 'GET') throw new Error('No connection to the app');
+    queueChange(path, {method, body: options.body});
+    return {ok: true, queued: true};
+  }
+  if (method === 'GET') {
+    // The worker marks cached snapshots — that is how we know the laptop is away
+    staleData = res.headers.get('X-Coach-Cache') === '1';
+    showOffline();
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 503 && data.error === 'offline') throw new Error('Nothing saved for offline yet');
+    throw new Error(data.error || res.statusText);
+  }
+  return data;
+}
+/* The error message. What the server sends describes what happened; a person
+   also needs a way forward, so one is added according to the kind of error. */
+const WAY_OUT = [
+  [/offline|failed to fetch|networkerror|load failed/i,
+   'The computer with the app is not reachable. Your changes are saved here and will go through by themselves.'],
+  [/quota|rate limit|429|resource_exhausted/i,
+   'The free Gemini limit is used up for now. Try again in a few minutes.'],
+  [/look at the terminal|something went wrong/i,
+   'Look at the terminal where the app is running — the details are there.'],
+  [/already in your vocabulary/i, 'Open that card instead of making a second one.'],
+  [/not found/i, 'It may have been deleted. Refresh the page.'],
+];
+
+function errorText(err) {
+  const message = (err && err.message) ? err.message : 'Something went wrong';
+  const hint = (WAY_OUT.find(([test]) => test.test(message)) || [])[1];
+  // When the hint already says everything, the server text is not repeated
+  return hint ? (/look at the terminal|something went wrong/i.test(message) ? hint
+                 : `${message}. ${hint}`) : message;
+}
+
+function showError(node, err) { node.textContent = errorText(err); node.hidden = false; }
+
+/* “Deleted — Undo”. Instead of a question before the action: it happens at
+   once, and there are a few seconds to change your mind. A wrong press then
+   costs one click, not a card. */
+let undoTimer = null;
+function showUndo(text, token, after) {
+  const box = $('undo'), go = $('undo-go');
+  $('undo-text').textContent = text;
+  box.hidden = false;
+  go.hidden = !token;              // without a key this is just a message
+  go.disabled = false;
+  go.textContent = 'Undo';
+  if (!token) {
+    clearTimeout(undoTimer);
+    undoTimer = setTimeout(() => { box.hidden = true; }, 6000);
+    return;
+  }
+  clearTimeout(undoTimer);
+  undoTimer = setTimeout(() => { box.hidden = true; }, 12000);
+  go.onclick = async () => {
+    go.disabled = true;
+    try {
+      await api('/api/undo', {body: {token}});
+      $('undo-text').textContent = 'Brought back.';
+      go.textContent = '';
+      clearTimeout(undoTimer);
+      undoTimer = setTimeout(() => { box.hidden = true; }, 3000);
+      if (after) await after();
+    } catch (err) { $('undo-text').textContent = errorText(err); go.disabled = false; }
+  };
+}
+$('undo-close').onclick = () => { clearTimeout(undoTimer); $('undo').hidden = true; };
+/* Pronunciation. On phones the voice list arrives late, and speak() right
+   after cancel() is often swallowed — so the voice is chosen separately and
+   the previous phrase is cancelled only when it is really being spoken. */
+const canSpeak = 'speechSynthesis' in window;
+if (canSpeak) {
+  speechSynthesis.getVoices();  // nudge the browser into loading the list
+  speechSynthesis.addEventListener('voiceschanged', () => {});
+}
+function englishVoice() {
+  const voices = (canSpeak && speechSynthesis.getVoices()) || [];
+  const en = (code) => voices.find((v) => (v.lang || '').replace('_', '-').toLowerCase().startsWith(code));
+  return en('en-gb') || en('en-us') || en('en') || null;
+}
+function speak(text, button) {
+  if (!canSpeak || !text) return;
+  const say = () => {
+    const phrase = new SpeechSynthesisUtterance(String(text));
+    const voice = englishVoice();
+    phrase.lang = voice ? voice.lang : 'en-GB';
+    if (voice) phrase.voice = voice;
+    phrase.rate = 0.95;
+    let started = false;
+    phrase.onstart = () => { started = true; if (button) button.classList.add('on'); };
+    phrase.onend = phrase.onerror = () => { if (button) button.classList.remove('on'); };
+    // Fail quietly: a phone may have no English voice at all
+    setTimeout(() => {
+      if (started || !button) return;
+      button.textContent = '⚠';
+      button.title = 'The browser has no English voice. Android: Settings → Languages & input'
+                   + ' → Text-to-speech → install English. iPhone: Settings → Accessibility → Spoken Content.';
+      setTimeout(() => { button.textContent = '🔊'; }, 4000);
+    }, 1200);
+    speechSynthesis.resume();  // in case the engine is stuck on pause
+    speechSynthesis.speak(phrase);
+  };
+  if (speechSynthesis.speaking || speechSynthesis.pending) {
+    speechSynthesis.cancel();
+    setTimeout(say, 120);
+  } else {
+    say();
+  }
+}
+/* The favourite star. The state is changed on the word object itself, so one
+   click does not redraw the whole list. */
+function starButton(w, after) {
+  const label = () => (w.favorite ? '★' : '☆');
+  const hint = () => (w.favorite ? 'Remove from favourites' : 'Add to favourites');
+  const btn = h('button', {class: 'star' + (w.favorite ? ' on' : ''), type: 'button',
+    title: hint(), 'aria-label': 'Favourite', 'aria-pressed': w.favorite ? 'true' : 'false',
+    onclick: async (e) => {
+      e.stopPropagation(); e.preventDefault();
+      const next = w.favorite ? 0 : 1;
+      btn.disabled = true;
+      try {
+        await api('/api/words/' + w.id, {body: {favorite: !!next}});
+        w.favorite = next;
+        btn.textContent = label(); btn.title = hint();
+        btn.classList.toggle('on', !!next);
+        btn.setAttribute('aria-pressed', next ? 'true' : 'false');
+        refreshStats();
+        if (after) after();
+      } catch (err) { /* leave it as it was */ }
+      btn.disabled = false;
+    }}, label());
+  return btn;
+}
+function speakButton(text) {
+  return h('button', {class: 'speak', type: 'button', title: 'Pronunciation', 'aria-label': 'Play pronunciation',
+                      onclick: (e) => { e.stopPropagation(); e.preventDefault();
+                        speak(typeof text === 'function' ? text() : text, e.currentTarget); }}, '🔊');
+}
+function examplesList(examples, onDelete) {
+  return h('ul', {class: 'examples'}, (examples || []).map((ex, i) => {
+    const wrong = ex.correct === false;
+    return h('li', null,
+      h('div', {class: wrong ? 'ex-wrong' : ''},
+        ex.correct !== undefined && h('span', {class: wrong ? 'mark bad' : 'mark ok'}, wrong ? '✗ ' : '✓ '),
+        ex.tense && h('span', {class: 'chip tense'}, ex.tense), ex.tense && ' ',
+        ex.own && h('span', {class: 'chip mine'}, 'mine'), ex.own && ' ',
+        h('span', {class: 'en'}, ex.en), ' ', !wrong && speakButton(ex.en),
+        onDelete && h('button', {class: 'speak', type: 'button', title: 'Remove this example',
+                                 'aria-label': 'Remove this example',
+                                 onclick: () => onDelete(i)}, '✕')),
+      ex.uk && h('div', {class: 'uk'}, ex.uk));
+  }));
+}
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+    reader.onerror = () => reject(new Error('Could not read the file'));
+    reader.readAsDataURL(file);
+  });
+}
+function segment(box, options, current, onPick) {
+  box.replaceChildren(...options.map(([value, label, count, disabled]) =>
+    h('button', {type: 'button', class: value === current ? 'on' : '', disabled: !!disabled,
+                 'aria-pressed': String(value === current), onclick: () => onPick(value)},
+      label, count != null && h('small', null, count))));
+}
+
+// ---------- Navigation ----------
+const TITLES = {
+  upload: ['Upload', 'Paste a phrase or text, or upload images, PDFs and text files — the agent turns them into a lesson.'],
+  materials: ['Materials', 'Lessons the agent built from your material.'],
+  words: ['Vocabulary', 'Add a word or phrase and the agent creates a card with a translation and examples.'],
+  review: ['Review', 'Cards come back at growing intervals: the better you know a word, the less often you see it.'],
+  quiz: ['Quiz', 'Quizzes are built from your vocabulary and use no model requests.'],
+  chat: ['Coach', 'Write or speak in English — the coach replies and corrects your mistakes.'],
+  assistant: ['Assistant', 'Describe a task in your own words. It checks the vocabulary first '
+                           + 'and writes only after you confirm.'],
+};
+let meta = {categories: [], levels: []};
+const loaders = {};
+function activate(view) {
+  document.querySelectorAll('.view').forEach((s) => s.classList.toggle('on', s.id === view));
+  document.querySelectorAll('#nav button[data-view]').forEach((b) => b.classList.toggle('on', b.dataset.view === view));
+  const [title, sub] = TITLES[view] || ['English Coach', ''];
+  $('view-title').textContent = title; $('view-sub').textContent = sub;
+  document.body.dataset.view = view;   // this is how the styles know which view is open
+  try { localStorage.setItem('view', view); } catch (e) {}
+}
+/* The view lives in the address, not only in browser storage. That makes the
+   back button work — in the installed app it used to just close it — and gives
+   every lesson a link of its own. */
+const VIEWS = [...document.querySelectorAll('#nav button[data-view]')].map((b) => b.dataset.view);
+
+function routeFromHash() {
+  const raw = decodeURIComponent((location.hash || '').replace(/^#\/?/, ''));
+  const [view, id] = raw.split('/');
+  return VIEWS.includes(view) ? {view, id: id || ''} : null;
+}
+
+function applyRoute() {
+  const route = routeFromHash();
+  if (!route) return;
+  activate(route.view);
+  $('scroll').scrollTop = 0;
+  if (route.view === 'materials' && route.id) return openLesson(route.id);
+  if (loaders[route.view]) loaders[route.view]();
+}
+
+/** Move to a view through the address; applyRoute redraws the page itself. */
+function openView(view, id) {
+  const target = '#' + view + (id ? '/' + id : '');
+  if (location.hash === target) return applyRoute();
+  location.hash = target;
+}
+
+window.addEventListener('hashchange', applyRoute);
+document.querySelectorAll('#nav button[data-view]').forEach((b) => b.addEventListener('click', () => openView(b.dataset.view)));
+
+// ---------- Theme ----------
+const systemDark = window.matchMedia('(prefers-color-scheme: dark)');
+function themeNow() {
+  const picked = document.documentElement.dataset.theme;
+  if (picked === 'light' || picked === 'dark') return picked;
+  return systemDark.matches ? 'dark' : 'light';
+}
+function markTheme() {
+  const now = themeNow();
+  document.querySelectorAll('[data-theme-set]').forEach((b) => {
+    const on = b.dataset.themeSet === now;
+    b.classList.toggle('sel', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  const bar = document.querySelector('meta[name="theme-color"]');  // the browser bar colour on a phone
+  if (bar) bar.content = now === 'dark' ? '#131120' : '#faf8ff';
+}
+document.querySelectorAll('[data-theme-set]').forEach((b) => b.addEventListener('click', () => {
+  const mode = b.dataset.themeSet;
+  document.documentElement.dataset.theme = mode;
+  try { localStorage.setItem('coach-theme', mode); } catch (e) {}
+  markTheme();
+}));
+systemDark.addEventListener('change', markTheme);
+markTheme();
+async function refreshStats() {
+  try {
+    meta = await api('/api/stats');
+    for (const [id, n] of [['n-materials', meta.materials], ['n-words', meta.words], ['n-due', meta.due]]) {
+      $(id).textContent = n; $(id).hidden = !n;
+    }
+    drawToday();
+  } catch (e) {
+    // A background refresh of the counters. Not worth making noise about: the
+    // offline badge already reports a lost connection — but it should not
+    // vanish silently either, so a trace stays in the console.
+    console.warn('Stats are stale:', e.message);
+  }
+}
+
+/* How much was done today. The rest of the app shows only what is left, and
+   900 cards left is disheartening; this is the one place that shows movement. */
+function drawToday() {
+  const t = meta.today;
+  if (!t) return;
+  const cards = (count) => `${count} ${count === 1 ? 'card' : 'cards'}`;
+  const body = [
+    h('div', {class: 't-label'}, 'Today'),
+    h('div', {class: 't-main'}, t.done ? cards(t.done) : 'Nothing yet'),
+    h('div', {class: 't-sub'},
+      t.done ? `${t.learned} learned · ${t.postponed} put off`
+             : meta.due ? `${cards(meta.due)} waiting` : 'Nothing is due'),
+    t.streak > 1 ? h('div', {class: 't-sub t-streak'}, `${t.streak} days in a row`) : null,
+  ];
+  for (const id of ['today-side', 'today-review']) {
+    const box = $(id);
+    if (!box) continue;
+    box.replaceChildren(...body.filter(Boolean).map((node) => node.cloneNode(true)));
+    box.hidden = !meta.words;
+  }
+}
+
+/* Collapsing the filters. The button only appears on a narrow screen — CSS
+   does that — and this handles state, accessibility and the summary line. */
+function setupFilterPanel(panelId, toggleId, summary) {
+  const panel = $(panelId), toggle = $(toggleId);
+  if (!panel || !toggle) return () => {};
+  const apply = () => {
+    const open = panel.classList.contains('open');
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    const text = summary ? summary() : '';
+    const label = toggle.querySelector('span:first-child');
+    if (label && text) label.textContent = text;
+  };
+  toggle.addEventListener('click', () => { panel.classList.toggle('open'); apply(); });
+  return apply;
+}
+
+// ---------- Upload ----------
+const typeNames = {text: 'Text', image: 'Image', pdf: 'PDF', file: 'File', files: 'Files'};
+const MAX_FILES = 8, MAX_BYTES = 10 * 1024 * 1024;
+let picked = [];
+function renderPicked() {
+  const total = picked.reduce((sum, f) => sum + f.size, 0);
+  $('m-count').textContent = picked.length
+    ? `${picked.length} of ${MAX_FILES} selected · ${(total / 1048576).toFixed(1)} MB`
+    : 'No files selected';
+  $('m-files').replaceChildren(...picked.map((f, i) =>
+    h('span', {class: 'chip'}, f.name, ' ',
+      h('button', {class: 'speak', type: 'button', 'aria-label': 'Remove ' + f.name,
+                   onclick: () => { picked.splice(i, 1); renderPicked(); }}, '✕'))));
+}
+$('m-file').addEventListener('change', (e) => {
+  for (const f of e.target.files) {
+    if (!picked.some((p) => p.name === f.name && p.size === f.size)) picked.push(f);
+  }
+  e.target.value = ''; $('m-error').hidden = true; renderPicked();
+});
+$('material-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const text = $('m-text').value.trim();
+  $('m-error').hidden = true;
+  if (!text && !picked.length) return showError($('m-error'), new Error('add some text or a file'));
+  if (picked.length > MAX_FILES) return showError($('m-error'), new Error(`too many files, ${MAX_FILES} at most`));
+  if (picked.reduce((sum, f) => sum + f.size, 0) > MAX_BYTES)
+    return showError($('m-error'), new Error('the files are over 10 MB in total'));
+  $('m-submit').disabled = true; $('m-result').hidden = true;
+  $('m-status').textContent = 'Building the lesson, this can take a minute…';
+  try {
+    const body = {text};
+    body.files = await Promise.all(picked.map(async (f) => ({name: f.name, type: f.type, data: await fileToBase64(f)})));
+    const res = await api('/api/materials', {body});
+    e.target.reset(); picked = []; renderPicked(); refreshStats();
+    // A new lesson gets its own address, so it can be linked to
+    if (res.kind === 'words') showWordsResult(res); else openView('materials', res.material.id);
+  } catch (err) { showError($('m-error'), err); }
+  finally { $('m-submit').disabled = false; $('m-status').textContent = ''; }
+});
+/* A word list from an article. Every line is a separate model request, so
+   there is a pause between them: free Gemini allows about 10 a minute.
+   A word already in the vocabulary costs nothing, so it is not waited on. */
+const LIST_PAUSE = 12000;
+let listStop = false;
+
+function parseWordList(text) {
+  return text.split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#'))
+    .map((line) => {
+      const match = line.match(/^(.+?)\s+[—–-]\s+(.*)$/);
+      return match ? {term: match[1].trim(), hint: match[2].trim()} : {term: line, hint: ''};
+    })
+    .filter((entry) => entry.term);
+}
+
+$('list-stop').addEventListener('click', () => { listStop = true; $('list-stop').disabled = true; });
+
+$('list-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  $('list-error').hidden = true;
+  const entries = parseWordList($('list-text').value);
+  if (!entries.length) return showError($('list-error'), new Error('paste a list of words first'));
+
+  listStop = false;
+  const log = $('list-log'), bar = $('list-bar');
+  log.replaceChildren(); bar.hidden = false;
+  $('list-submit').disabled = true;
+  $('list-stop').hidden = false; $('list-stop').disabled = false;
+
+  const note = (text, kind) => log.prepend(h('div', {class: kind}, text));
+  let created = 0, known = 0, failed = 0;
+
+  for (let i = 0; i < entries.length; i++) {
+    if (listStop) { note('Stopped.', 'muted'); break; }
+    const {term, hint} = entries[i];
+    $('list-status').textContent = `${i + 1} of ${entries.length} · ${term}`;
+    bar.firstChild.style.width = `${(i / entries.length) * 100}%`;
+    let spent = false;
+    try {
+      const res = await api('/api/words', {body: {term, hint}});
+      if (res.existed) { known++; note(`${res.term} — already in your vocabulary`, 'muted'); }
+      else {
+        created++; spent = true;
+        const extra = (res.added || []).length ? ` · with it: ${res.added.join(', ')}` : '';
+        note(`${res.term}${extra}`, 'ok-line');
+      }
+    } catch (err) { failed++; spent = true; note(`${term} — ${err.message}`, 'bad-line'); }
+    // Pause only after a real model request, and not after the last word
+    if (spent && i < entries.length - 1 && !listStop) await new Promise((r) => setTimeout(r, LIST_PAUSE));
+  }
+
+  bar.firstChild.style.width = '100%';
+  $('list-status').textContent = `Added ${created}` + (known ? `, already there ${known}` : '')
+                               + (failed ? `, failed ${failed}` : '');
+  $('list-submit').disabled = false; $('list-stop').hidden = true;
+  if (created) refreshStats();
+});
+
+/** Material with no grammar: its words went straight into the vocabulary. */
+function showWordsResult(res) {
+  const group = (title, terms) => terms.length ? h('div', {style: 'margin-top:12px'},
+    h('span', {class: 'label'}, `${title} · ${terms.length}`),
+    h('div', {class: 'family'}, terms.map((t) => h('span', {class: 'chip'}, t)))) : null;
+  $('m-result').replaceChildren(
+    h('h3', null, res.added.length ? 'Added to your vocabulary' : 'Nothing new to add'),
+    h('p', {class: 'muted'}, 'There was no grammar to build a lesson from, so these went straight into your vocabulary as cards.'),
+    group('New cards', res.added),
+    group('Already in your vocabulary', res.skipped),
+    h('button', {class: 'btn primary', type: 'button', style: 'margin-top:16px',
+                 onclick: () => openView('words')}, 'Open vocabulary'));
+  $('m-result').hidden = false;
+}
+loaders.upload = () => { $('m-error').hidden = true; };
+
+// ---------- Materials ----------
+let allMaterials = [], materialLevel = '';
+const lessonLevel = (m) => m.lesson.level || '';
+const lessonKind = (m) => ((m.lesson.sections || []).length ? 'grammar' : 'vocabulary');
+const LEVEL_NAMES = {A1: 'Beginner', A2: 'Elementary', B1: 'Intermediate',
+                     B2: 'Upper-intermediate', C1: 'Advanced', '': 'Level not set'};
+const KINDS = [['grammar', 'Grammar'], ['vocabulary', 'Vocabulary']];
+function lessonRow(m) {
+  return h('div', {class: 'card row', style: 'justify-content:space-between'},
+    h('div', null,
+      h('b', null, m.title),
+      h('div', {class: 'muted small'},
+        `${typeNames[m.source_type] || m.source_type} · ${m.lesson.items.length} words and phrases · ${m.created_at}`)),
+    h('button', {class: 'btn', type: 'button', onclick: () => openView('materials', m.id)}, 'Open'));
+}
+function renderMaterials() {
+  const q = $('mf-search').value.trim().toLowerCase(), box = $('materials-list');
+  const count = (lvl) => allMaterials.filter((m) => lessonLevel(m) === lvl).length;
+  segment($('mf-level'), [['', 'All levels', allMaterials.length], ...meta.levels.map((l) => [l, l, count(l)])],
+    materialLevel, (value) => { materialLevel = value; renderMaterials(); });
+  const shown = allMaterials.filter((m) => (!materialLevel || lessonLevel(m) === materialLevel) &&
+    (!q || m.title.toLowerCase().includes(q)));
+  // Level → lesson type. Inside a group, in the order added, which follows the course.
+  const groups = [...meta.levels, ''].map((lvl) => ({
+    lvl, items: shown.filter((m) => lessonLevel(m) === lvl).sort((a, b) => a.id - b.id),
+  })).filter((g) => g.items.length);
+  box.replaceChildren(...groups.map((g) =>
+    h('details', {class: 'group', open: true},
+      h('summary', null,
+        h('span', {class: 'chip lvl'}, g.lvl || '—'),
+        h('span', {class: 'gname'}, LEVEL_NAMES[g.lvl] ?? g.lvl),
+        h('span', {class: 'muted small'}, `${g.items.length} ${g.items.length === 1 ? 'lesson' : 'lessons'}`)),
+      h('div', {class: 'gbody'}, KINDS.map(([kind, label]) => {
+        const items = g.items.filter((m) => lessonKind(m) === kind);
+        if (!items.length) return null;
+        return h('div', {class: 'subgroup'},
+          h('span', {class: 'label'}, `${label} · ${items.length}`),
+          h('div', {class: 'stack'}, items.map(lessonRow)));
+      })))));
+  if (!shown.length) box.append(h('div', {class: 'empty'},
+    allMaterials.length ? h('p', null, 'No lessons match these filters.') : [
+      h('p', null, 'No lessons yet.'),
+      h('button', {class: 'btn primary', type: 'button', onclick: () => openView('upload')}, 'Upload your first material')]));
+}
+loaders.materials = async () => {
+  $('lesson').hidden = true; $('materials-home').hidden = false;
+  if (!allMaterials.length) showSkeleton($('materials-list'), 4);
+  try { await refreshStats(); allMaterials = (await api('/api/materials')).materials; renderMaterials(); }
+  catch (err) {
+    $('materials-list').replaceChildren(h('div', {class: 'empty'},
+      h('div', null, errorText(err)),
+      h('button', {class: 'btn', type: 'button', style: 'margin-top:12px',
+        onclick: () => loaders.materials()}, 'Try again')));
+  } finally { $('materials-list').removeAttribute('aria-busy'); }
+};
+$('mf-search').addEventListener('input', renderMaterials);
+
+function normalize(text) {
+  return String(text).toLowerCase().replace(/[’‘`]/g, "'").replace(/[.!?,;]+$/g, '').replace(/\s+/g, ' ').trim();
+}
+function exerciseBlock(exercise, number) {
+  const questions = exercise.questions.map((q, i) => {
+    const result = h('span', {class: 'small'});
+    const accepted = q.answers.map(normalize);
+    const verdict = (given) => {
+      const right = accepted.includes(normalize(given));
+      result.className = 'small ' + (right ? 'mark ok' : 'mark bad');
+      result.textContent = right ? '✓ Correct' : '✗ Correct answer: ' + q.answers.join(' / ');
+      return right;
+    };
+    let control;
+    if (q.options && q.options.length) {
+      control = h('div', {class: 'row'}, q.options.map((opt) =>
+        h('button', {class: 'btn opt', type: 'button', onclick: (e) => {
+          control.querySelectorAll('button').forEach((b) => b.classList.remove('right', 'wrong'));
+          e.target.classList.add(verdict(opt) ? 'right' : 'wrong');
+        }}, opt)));
+    } else {
+      const field = h('input', {type: 'text', class: 'grow', 'aria-label': 'Answer ' + (i + 1), autocomplete: 'off'});
+      const check = () => { if (field.value.trim()) verdict(field.value); };
+      field.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); check(); } });
+      control = h('div', {class: 'row'}, field, h('button', {class: 'btn', type: 'button', onclick: check}, 'Check'));
+    }
+    return h('li', null, h('div', {class: 'en'}, q.prompt), control, result);
+  });
+  const key = h('ol', {class: 'key', hidden: true}, exercise.questions.map((q) => h('li', null, q.answers.join(' / '))));
+  return h('div', {class: 'card exercise'},
+    h('h3', null, `Exercise ${number}. ${exercise.title}`),
+    exercise.instruction_uk && h('p', {class: 'muted'}, exercise.instruction_uk),
+    h('ol', {class: 'questions'}, questions),
+    h('button', {class: 'btn link no-print', type: 'button',
+      onclick: (e) => { key.hidden = !key.hidden; e.target.textContent = key.hidden ? 'Show answers' : 'Hide answers'; }},
+      'Show answers'),
+    key);
+}
+function sectionBlock(section) {
+  return h('div', {class: 'card'},
+    h('h3', {class: 'sec'}, section.heading),
+    section.explanation_uk && h('p', null, section.explanation_uk),
+    section.table && h('div', {class: 'table-wrap'}, h('table', null,
+      section.table.headers.length ? h('thead', null, h('tr', null, section.table.headers.map((c) => h('th', null, c)))) : null,
+      h('tbody', null, section.table.rows.map((row) => h('tr', null, row.map((c) => h('td', null, c))))))),
+    examplesList(section.examples));
+}
+/** Your own notes on a lesson: saved as soon as the field loses focus. */
+function notesBox(m) {
+  // role=status: a screen reader has to announce the change from “Saving…” to “Saved”
+  const status = h('span', {class: 'muted small no-print', role: 'status', 'aria-live': 'polite'});
+  const field = h('textarea', {rows: 3, 'aria-label': 'My notes',
+                               placeholder: 'Your notes about this lesson — questions, examples from work, things to revise…'});
+  field.value = m.notes || '';
+  const grow = () => { field.style.height = 'auto'; field.style.height = field.scrollHeight + 'px'; };
+  field.addEventListener('input', () => { grow(); status.textContent = ''; });
+  field.addEventListener('blur', async () => {
+    if (field.value === (m.notes || '')) return;
+    status.textContent = 'Saving…';
+    try { await api('/api/materials/' + m.id, {body: {notes: field.value}}); m.notes = field.value; status.textContent = 'Saved'; }
+    catch (err) { status.textContent = errorText(err); }
+  });
+  setTimeout(grow, 0);
+  return h('div', {class: 'card notes'},
+    h('div', {class: 'row', style: 'justify-content:space-between;margin-bottom:8px'},
+      h('h3', {style: 'margin:0'}, 'My notes'), status),
+    field);
+}
+/** Open a lesson by the id in the address — works even when the page was
+    opened straight from a link, before the lesson list has loaded. */
+async function openLesson(id) {
+  const known = allMaterials.find((m) => String(m.id) === String(id));
+  if (known) return showLesson(known);
+  $('lesson').hidden = true; $('materials-home').hidden = false;
+  showSkeleton($('materials-list'), 3);
+  try {
+    allMaterials = (await api('/api/materials')).materials;
+    const found = allMaterials.find((m) => String(m.id) === String(id));
+    if (found) return showLesson(found);
+    renderMaterials();
+    showUndo('That lesson is no longer here.', null, null);
+  } catch (err) {
+    $('materials-list').replaceChildren(h('div', {class: 'empty'},
+      h('div', null, errorText(err)),
+      h('button', {class: 'btn', type: 'button', style: 'margin-top:12px',
+        onclick: () => openLesson(id)}, 'Try again')));
+  } finally { $('materials-list').removeAttribute('aria-busy'); }
+}
+
+function showLesson(m) {
+  const lesson = m.lesson, box = $('lesson'), status = h('span', {class: 'muted small'});
+  const sections = lesson.sections || [], exercises = lesson.exercises || [];
+  async function add(indexes, button) {
+    button.disabled = true;
+    try {
+      const r = await api('/api/words/from-material', {body: {material_id: m.id, indexes}});
+      status.textContent = `Added: ${r.added}` + (r.skipped ? `, already there: ${r.skipped}` : '') +
+        ((r.related || []).length ? `, plus ${r.related.length} related` : '');
+      if (indexes) button.textContent = 'Added'; else button.disabled = false;
+      refreshStats();
+    } catch (err) { status.textContent = errorText(err); button.disabled = false; }
+  }
+  // replaceChildren, unlike h(), would turn null into the text “null” — so filter it out
+  const parts = [
+    h('div', {class: 'row no-print', style: 'justify-content:space-between'},
+      h('button', {class: 'btn link', type: 'button',
+                   onclick: () => openView('materials')}, '← Back to lessons'),
+      h('button', {class: 'btn', type: 'button', onclick: () => window.print()}, 'Print / save as PDF')),
+    h('div', {style: 'margin:12px 0 20px'},
+      h('h2', null, m.title),
+      h('div', {class: 'row'},
+        h('select', {class: 'no-print', 'aria-label': 'Lesson level', title: 'Lesson level', onchange: async (e) => {
+          lesson.level = e.target.value; await api('/api/materials/' + m.id, {body: {level: e.target.value}});
+        }}, !lesson.level && h('option', {value: '', selected: true}, 'No level'),
+          meta.levels.map((l) => h('option', {value: l, selected: l === lesson.level}, l))),
+        h('span', {class: 'chip'}, sections.length ? 'Grammar' : 'Vocabulary'),
+        h('span', {class: 'chip'}, lesson.topic_type === 'programming' ? 'Programming' : 'General'),
+        h('span', {class: 'chip'}, typeNames[m.source_type] || m.source_type),
+        m.file_name && h('span', {class: 'muted small'}, m.file_name))),
+    h('div', {class: 'card'}, h('h3', null, 'About this material'), h('p', null, lesson.summary_uk),
+      lesson.tips_uk.length ? h('div', {class: 'note'}, h('b', null, 'Watch out'),
+        h('ul', {style: 'margin:0;padding-left:18px'}, lesson.tips_uk.map((t) => h('li', null, t)))) : null),
+    notesBox(m),
+    sections.length ? h('h3', {class: 'part'}, 'Theory') : null,
+    h('div', {class: 'stack'}, sections.map(sectionBlock)),
+    exercises.length ? h('h3', {class: 'part'}, 'Exercises') : null,
+    h('div', {class: 'stack'}, exercises.map((ex, i) => exerciseBlock(ex, i + 1))),
+    lesson.items.length ? h('div', {class: 'row', style: 'margin:26px 0 12px;justify-content:space-between'},
+      h('h3', {style: 'margin:0;font-size:19px'}, 'Words and phrases'),
+      h('div', {class: 'row no-print'}, status,
+        h('button', {class: 'btn primary', type: 'button', onclick: (e) => add(null, e.target)}, 'Add all to vocabulary'))) : null,
+    h('div', {class: 'stack'}, lesson.items.map((item, i) =>
+      h('div', {class: 'card'},
+        h('div', {class: 'row', style: 'justify-content:space-between'},
+          h('div', null, h('span', {class: 'term'}, item.term), ' ', speakButton(item.term), ' ',
+            h('span', {class: 'ipa'}, item.transcription), ' ', h('span', {class: 'pos'}, item.part_of_speech)),
+          h('div', {class: 'row'}, h('span', {class: 'chip lvl'}, item.level), h('span', {class: 'chip'}, item.category),
+            h('button', {class: 'btn no-print', type: 'button', onclick: (e) => add([i], e.target)}, 'Add'))),
+        item.forms && h('div', {class: 'ipa'}, 'Forms: ', item.forms),
+        h('div', {class: 'translation'}, item.translation_uk),
+        h('div', {class: 'muted'}, item.definition_en),
+        [['family', 'Word family'], ['synonyms', 'Synonyms']].map(([key, label]) =>
+          (item[key] || []).length ? h('div', {style: 'margin-top:12px'},
+            h('span', {class: 'label'}, label),
+            h('div', {class: 'family'}, item[key].map((rel) =>
+              h('span', {class: 'fam', title: [rel.translation_uk, rel.note_uk].filter(Boolean).join(' — ')},
+                h('span', null, rel.term),
+                rel.part_of_speech && h('span', {class: 'pos'}, rel.part_of_speech))))) : null),
+        examplesList(item.examples)))),
+    h('div', {class: 'no-print', style: 'margin-top:24px'},
+      h('button', {class: 'btn danger', type: 'button', onclick: async () => {
+        const res = await api('/api/materials/' + m.id, {method: 'DELETE'});
+        refreshStats(); openView('materials');   // the address must not point at a deleted lesson
+        showUndo(`Lesson “${m.title}” deleted. Words you had added stay in your vocabulary.`,
+          res.undo, () => { refreshStats(); openView('materials', m.id); });
+      }}, 'Delete lesson')),
+  ];
+  box.replaceChildren(...parts.filter((node) => node != null));
+  activate('materials');
+  $('materials-home').hidden = true; box.hidden = false; $('scroll').scrollTop = 0;
+}
+
+// ---------- Vocabulary ----------
+const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+const POS_GROUPS = [['noun', 'Nouns'], ['verb', 'Verbs'], ['adjective', 'Adjectives'],
+                    ['adverb', 'Adverbs'], ['phrase', 'Phrases'], ['other', 'Other']];
+/** The part of speech of a card; anything with several words counts as a phrase. */
+function posGroup(w) {
+  const pos = (w.part_of_speech || '').toLowerCase();
+  // The order matters: “adverb” contains “verb”, “pronoun” contains “noun”
+  if (/phrase|phrasal|idiom|expression|collocation/.test(pos)) return 'phrase';
+  if (/adverb/.test(pos)) return 'adverb';
+  if (/adjective/.test(pos)) return 'adjective';
+  if (/pronoun|preposition|conjunction|determiner|article|interjection|numeral/.test(pos)) return 'other';
+  if (/noun/.test(pos)) return 'noun';
+  if (/verb/.test(pos)) return 'verb';          // modal and auxiliary verbs land here too
+  if (/\s/.test((w.term || '').trim())) return 'phrase';   // unlabelled: decide by word count
+  return 'other';
+}
+const posLabel = (key) => (POS_GROUPS.find(([k]) => k === key) || [, 'Other'])[1];
+let allWords = [], wordPos = '', wordLetter = '';
+const firstLetter = (w) => {
+  const c = w.term.trim()[0] ? w.term.trim()[0].toUpperCase() : '#';
+  return LETTERS.includes(c) ? c : '#';
+};
+const findWord = (term) => allWords.find((w) => w.term.toLowerCase() === String(term).toLowerCase());
+function fillFilters() {
+  const fill = (select, first, values) => {
+    const keep = select.value;
+    select.replaceChildren(h('option', {value: ''}, first), ...values.map((v) => h('option', {value: v}, v)));
+    select.value = values.includes(keep) ? keep : '';
+  };
+  fill($('f-category'), 'All categories', meta.categories);
+  fill($('f-level'), 'All levels', meta.levels);
+  const keep = $('f-collection').value;
+  $('f-collection').replaceChildren(h('option', {value: ''}, 'All collections'),
+    ...(meta.collections || []).map((c) => h('option', {value: String(c.id)}, `${c.name} (${c.words})`)));
+  $('f-collection').value = (meta.collections || []).some((c) => String(c.id) === keep) ? keep : '';
+}
+/** The collection chips on a card: a click puts the word in or takes it out. */
+/* A word's collections. Collapsed, only the ones it already belongs to are
+   shown; the full list opens on a button, because there can be many and
+   there is no need to see them every time. */
+function collectionsBlock(w) {
+  const all = meta.collections || [];
+  if (!all.length) return null;
+  const mine = () => all.filter((c) => (w.collections || []).includes(c.id));
+
+  const chips = h('div', {class: 'family'});
+  const draw = () => {
+    const inside = mine();
+    chips.replaceChildren(...inside.map((c) => h('span', {class: 'fam flat'}, c.name)));
+    chips.hidden = !inside.length;
+    button.textContent = inside.length ? '+ Change collections' : '+ Add to collection';
+  };
+
+  // size is at least 3 so the select reads as a multiple-choice list straight
+  // away, rather than as an ordinary dropdown
+  const select = h('select', {multiple: true, size: Math.min(Math.max(all.length, 3), 6),
+    'aria-label': 'Collections for this word'},
+    all.map((c) => h('option', {value: String(c.id)}, `${c.name} (${c.words})`)));
+  const saveBtn = h('button', {class: 'btn primary sm', type: 'button', onclick: () => save()}, 'Save');
+  const form = h('div', {class: 'coll-pick', hidden: true}, select,
+    h('p', {class: 'muted small', style: 'margin:6px 0 0'},
+      'Hold Ctrl (⌘ on a Mac) to pick more than one.'),
+    h('div', {class: 'row', style: 'margin-top:10px'}, saveBtn,
+      h('button', {class: 'btn link sm', type: 'button', onclick: () => close()}, 'Cancel')));
+
+  function open() {
+    const inside = (w.collections || []);
+    for (const option of select.options) option.selected = inside.includes(Number(option.value));
+    form.hidden = false; button.disabled = true;
+  }
+  function close() { form.hidden = true; button.disabled = false; }
+  async function save() {
+    const wanted = [...select.selectedOptions].map((o) => Number(o.value));
+    const now = w.collections || [];
+    const changes = [...all.filter((c) => wanted.includes(c.id) && !now.includes(c.id))
+                            .map((c) => [c.id, true]),
+                     ...all.filter((c) => !wanted.includes(c.id) && now.includes(c.id))
+                            .map((c) => [c.id, false])];
+    saveBtn.disabled = true;
+    try {
+      for (const [id, on] of changes) {
+        await api(`/api/words/${w.id}/collections`, {body: {collection_id: id, on}});
+      }
+      w.collections = wanted;
+      draw(); close();
+      await refreshStats(); fillFilters();   // counters in the filters and in the collection list
+    } catch (err) { showError($('w-error'), err); }
+    saveBtn.disabled = false;
+  }
+
+  const button = h('button', {class: 'btn link sm', type: 'button', onclick: () => open()}, '');
+  draw();
+  return h('div', {class: 'collections', style: 'margin-top:18px'},
+    h('span', {class: 'label'}, 'Collections'), chips, button, form);
+}
+/* Redraw one card in place. The whole list is left alone: otherwise the card
+   would collapse and the page would jump to the top. */
+function refreshCard(node, w) {
+  if (!node) return null;
+  const fresh = wordCard(w);
+  fresh.open = node.open;
+  node.replaceWith(fresh);
+  return fresh;
+}
+/** Clear the filters, open the word's card and highlight it. */
+function revealWord(term) {
+  $('f-search').value = ''; $('f-category').value = ''; $('f-level').value = ''; $('f-collection').value = '';
+  $('f-status').value = 'all';  // the word may already be marked learned
+  wordPos = ''; wordLetter = '';
+  renderWords();
+  const card = $('words-list').querySelector(`[data-term="${CSS.escape(String(term).toLowerCase())}"]`);
+  if (!card) return;
+  $('words-list').querySelectorAll('.word[open]').forEach((d) => { if (d !== card) d.open = false; });
+  card.open = true;
+  card.scrollIntoView({block: 'center', behavior: 'smooth'});
+  card.classList.remove('flash'); void card.offsetWidth; card.classList.add('flash');
+}
+/** Jump to a related word: if it is not in the vocabulary yet, make the card first. */
+async function goToRelative(term, chip) {
+  if (findWord(term)) return revealWord(term);
+  const label = chip.textContent;
+  chip.disabled = true; chip.textContent = 'Adding…';
+  try {
+    const r = await api('/api/words', {body: {term}});
+    await loaders.words();
+    revealWord(r.term || term);
+  } catch (err) {
+    chip.disabled = false; chip.textContent = label;
+    showError($('w-error'), err);
+  }
+}
+/** The list of related words or synonyms, each one clickable. */
+function relatedBlock(w, key, label) {
+  const items = w[key] || [];
+  if (!items.length) return null;
+  return h('div', {style: 'margin-top:14px'},
+    h('span', {class: 'label'}, label),
+    h('div', {class: 'family'}, items.map((rel) => {
+      const hint = [rel.translation_uk, rel.note_uk].filter(Boolean).join(' — ');
+      return h('button', {class: 'fam', type: 'button', title: hint,
+        onclick: (e) => { e.preventDefault(); goToRelative(rel.term, e.currentTarget); }},
+        h('span', null, rel.term),
+        rel.part_of_speech && h('span', {class: 'pos'}, rel.part_of_speech),
+        h('span', {class: 'go'}, '→'));
+    })));
+}
+/** A short card with no examples, or an old one with no lists — filled out in one request. */
+function enrichBlock(w) {
+  const partial = !(w.examples || []).length;
+  if (!partial && ((w.family || []).length || (w.synonyms || []).length)) return null;
+  // role=status: a screen reader has to announce the change from “Saving…” to “Saved”
+  const status = h('span', {class: 'muted small', role: 'status', 'aria-live': 'polite'});
+  const btn = h('button', {class: 'btn link sm no-print', type: 'button', onclick: async () => {
+    const node = btn.closest('.word');
+    btn.disabled = true; status.textContent = 'Looking…';
+    try {
+      const res = await api(`/api/words/${w.id}/enrich`, {body: {}});
+      Object.assign(w, res.word || {});
+      refreshStats();
+      refreshCard(node, w);
+    } catch (err) { btn.disabled = false; status.textContent = errorText(err); }
+  }}, partial ? '+ Complete this card' : '+ Find word family and synonyms');
+  return h('div', {class: 'row', style: 'margin-top:14px'}, btn, status);
+}
+/* Editing the term in the card's own heading: the spelling decides which
+   letter the card sits under in the vocabulary, so "a bit" sometimes has to
+   become plain "bit". The other fields are not editable here. */
+function termEditor(w) {
+  const view = h('span', {class: 'term'}, w.term);
+  const input = h('input', {class: 'term-edit', type: 'text', hidden: true, 'aria-label': 'Word or phrase'});
+  const close = () => {
+    input.hidden = true; ok.hidden = true; no.hidden = true;
+    view.hidden = false; pencil.hidden = false;
+  };
+  const open = () => {
+    input.value = w.term;
+    view.hidden = true; pencil.hidden = true;
+    input.hidden = false; ok.hidden = false; no.hidden = false;
+    input.focus(); input.select();
+  };
+  const save = async () => {
+    const term = input.value.trim();
+    if (!term || term === w.term) return close();
+    ok.disabled = true;
+    try {
+      const res = await api('/api/words/' + w.id, {body: {term}});
+      // Fix the card in place: reloading the list would collapse it and throw
+      // the page over to a different letter.
+      Object.assign(w, res.word || {term});
+      view.textContent = w.term;
+      const card = view.closest('.word');
+      if (card) card.dataset.term = w.term.toLowerCase();
+      ok.disabled = false; close();
+    } catch (e) { ok.disabled = false; showError($('w-error'), e); close(); }
+  };
+  // Inside <summary> a click opens the card, so every action stops the event itself
+  const quiet = (fn) => (e) => { e.stopPropagation(); e.preventDefault(); fn(); };
+  const pencil = h('button', {class: 'pencil edit', type: 'button', title: 'Rename this word',
+    'aria-label': 'Rename', onclick: quiet(open)}, '✎');
+  const ok = h('button', {class: 'pencil ok', type: 'button', hidden: true,
+    title: 'Save', 'aria-label': 'Save', onclick: quiet(save)}, '✓');
+  const no = h('button', {class: 'pencil', type: 'button', hidden: true,
+    title: 'Cancel', 'aria-label': 'Cancel', onclick: quiet(close)}, '✕');
+  input.addEventListener('click', (e) => e.stopPropagation());
+  input.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') { e.preventDefault(); save(); }
+    if (e.key === 'Escape') { e.preventDefault(); close(); }
+  });
+  return [view, input, ok, no, pencil];
+}
+
+
+function wordCard(w) {
+  const pick = (values, current, field) => h('select', {'aria-label': field === 'level' ? 'Level' : 'Category',
+    onchange: async (e) => {
+      w[field] = e.target.value;
+      await api('/api/words/' + w.id, {body: {[field]: e.target.value}});
+      // The list is not redrawn: the select already shows the new value and
+      // the card should stay open where it is.
+    }}, values.map((v) => h('option', {value: v, selected: v === current}, v)));
+  const partial = !(w.examples || []).length;
+  const learnedToggle = h('button', {class: w.learned ? 'btn sm' : 'btn link sm', type: 'button',
+    title: w.learned ? 'Put it back into the review rotation' : 'Hide it from reviews',
+    onclick: async () => {
+      const node = learnedToggle.closest('.word');
+      learnedToggle.disabled = true;
+      try {
+        const res = await api('/api/words/' + w.id, {body: {learned: !w.learned}});
+        Object.assign(w, res.word || {learned: w.learned ? 0 : 1});
+        refreshStats();
+        refreshCard(node, w);     // the learned chip and the button label both change
+      } catch (err) { learnedToggle.disabled = false; showError($('w-error'), err); }
+    }}, w.learned ? 'Back to study' : 'Mark as learned');
+  return h('details', {class: 'card word', 'data-term': w.term.toLowerCase()},
+    h('summary', null,
+      h('div', {class: 'w-head'},
+        h('div', {class: 'w-line'}, termEditor(w),
+          // w.learned arrives as a number: 0 && … gives 0, and the zero used to show as text
+          w.learned ? h('span', {class: 'chip done', title: 'Learned: not shown in reviews'}, 'learned') : null,
+          partial && h('span', {class: 'chip partial',
+            title: 'Short card: open it and press “Complete this card” to add examples'}, 'to complete')),
+        // The translation right in the list: otherwise every word has to be opened
+        w.translation ? h('div', {class: 'w-tr', title: w.translation}, w.translation) : null),
+      h('div', {class: 'w-marks'}, starButton(w), speakButton(() => w.term))),
+    h('div', {class: 'body'},
+      h('div', {class: 'meta'},
+        h('div', null, h('span', {class: 'ipa'}, w.transcription), ' ',
+          h('span', {class: 'pos'}, w.part_of_speech)),
+        h('div', {class: 'translation'}, w.translation),
+        w.forms && h('div', {class: 'ipa', style: 'margin-top:6px'}, 'Forms: ', w.forms),
+        w.definition && h('p', {class: 'muted', style: 'margin-top:10px'}, w.definition),
+        relatedBlock(w, 'family', 'Word family'),
+        relatedBlock(w, 'synonyms', 'Synonyms'),
+        enrichBlock(w),
+        noteBox(w),
+        h('div', {class: 'row', style: 'margin-top:16px'},
+          pick(meta.categories, w.category, 'category'), pick(meta.levels, w.level, 'level'),
+          learnedToggle,
+          h('button', {class: 'btn danger sm', type: 'button', onclick: async () => {
+            const res = await api('/api/words/' + w.id, {method: 'DELETE'});
+            loaders.words();
+            showUndo(`“${w.term}” deleted.`, res.undo, () => loaders.words());
+          }}, 'Delete card')),
+        collectionsBlock(w)),
+      h('div', {class: 'ex'}, h('span', {class: 'label'}, 'Examples'), exampleBox(w))));
+}
+/** The card's examples; the form for your own example opens on a button. */
+function exampleBox(w) {
+  const list = h('div', null);
+  const error = h('div', {class: 'error small', hidden: true});
+  const en = h('input', {type: 'text', class: 'grow', placeholder: 'Your own example in English',
+                         'aria-label': 'Your own example in English', autocomplete: 'off'});
+  const uk = h('input', {type: 'text', class: 'grow', placeholder: 'Translation (optional)',
+                         'aria-label': 'Translation', autocomplete: 'off'});
+  const draw = () => list.replaceChildren(examplesList(w.examples, async (i) => {
+    try { w.examples = (await api(`/api/words/${w.id}/examples/${i}`, {method: 'DELETE'})).examples; draw(); }
+    catch (err) { showError(error, err); }
+  }));
+  const addBtn = h('button', {class: 'btn sm', type: 'button', onclick: async () => {
+    if (!en.value.trim()) return;
+    error.hidden = true; addBtn.disabled = true;
+    try {
+      w.examples = (await api(`/api/words/${w.id}/examples`, {body: {en: en.value, uk: uk.value}})).examples;
+      en.value = ''; uk.value = ''; draw(); en.focus();
+    } catch (err) { showError(error, err); }
+    finally { addBtn.disabled = false; }
+  }}, 'Add example');
+  for (const field of [en, uk]) {
+    field.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addBtn.click(); } });
+  }
+  const form = h('div', {class: 'own-form', hidden: true}, h('div', {class: 'row'}, en, uk, addBtn), error);
+  const toggle = h('button', {class: 'btn link sm no-print', type: 'button', onclick: () => {
+    form.hidden = !form.hidden;
+    toggle.textContent = form.hidden ? '+ Add your own example' : 'Done';
+    if (!form.hidden) en.focus();
+  }}, '+ Add your own example');
+  draw();
+  return h('div', null, list, h('div', {style: 'margin-top:8px'}, toggle), form);
+}
+/** Your own note on a word: a button opens the field, it saves on blur. */
+function noteBox(w) {
+  const view = h('div', {class: 'note small', hidden: !w.note}, w.note || '');
+  // role=status: a screen reader has to announce the change from “Saving…” to “Saved”
+  const status = h('span', {class: 'muted small', role: 'status', 'aria-live': 'polite'});
+  const field = h('textarea', {rows: 2, hidden: true, 'aria-label': 'Note about this word',
+                               placeholder: 'Your note: where you met this word, how to remember it…'});
+  field.value = w.note || '';
+  const grow = () => { field.style.height = 'auto'; field.style.height = field.scrollHeight + 'px'; };
+  const label = () => (w.note ? 'Edit note' : '+ Add note');
+  const toggle = h('button', {class: 'btn link sm no-print', type: 'button', onclick: () => {
+    const opening = field.hidden;
+    field.hidden = !opening;
+    view.hidden = opening || !w.note;
+    toggle.textContent = opening ? 'Done' : label();
+    if (opening) { grow(); field.focus(); } else { status.textContent = ''; }
+  }}, label());
+  field.addEventListener('input', () => { grow(); status.textContent = ''; });
+  field.addEventListener('blur', async () => {
+    if (field.value === (w.note || '')) return;
+    status.textContent = 'Saving…';
+    try {
+      await api('/api/words/' + w.id, {body: {note: field.value}});
+      w.note = field.value;
+      view.textContent = w.note;
+      view.hidden = !w.note || !field.hidden;  // while the field is open, do not repeat the text
+      status.textContent = 'Saved';
+    } catch (err) { status.textContent = errorText(err); }
+  });
+  return h('div', {style: 'margin-top:14px'}, view, field,
+    h('div', {class: 'row', style: 'margin-top:6px'}, toggle, status));
+}
+/* The summary on the collapsed vocabulary panel: what is narrowing the list now. */
+const wordsSummary = () => {
+  const named = (id) => ($(id).value ? ($(id).selectedOptions[0] || {}).textContent : '');
+  const status = $('f-status').value;
+  const parts = [
+    status === 'learned' ? 'Learned' : status === 'all' ? 'All' : '',
+    named('f-category'), named('f-level'), named('f-collection'),
+    wordPos ? posLabel(wordPos) : '', wordLetter,
+  ].filter(Boolean);
+  return parts.length ? 'Filters · ' + parts.join(' · ') : 'Filters';
+};
+const applyWordsPanel = setupFilterPanel('w-panel', 'w-ftoggle', wordsSummary);
+
+function renderWords() {
+  const q = $('f-search').value.trim().toLowerCase(), cat = $('f-category').value, lvl = $('f-level').value;
+  const col = $('f-collection').value;
+  // Learned words stay in the database but are hidden by default
+  const learned = allWords.filter((w) => w.learned).length;
+  const status = $('f-status').value || 'study';
+  $('f-status').replaceChildren(
+    h('option', {value: 'study', selected: status === 'study'}, `In study (${allWords.length - learned})`),
+    h('option', {value: 'learned', selected: status === 'learned'}, `Learned (${learned})`),
+    h('option', {value: 'all', selected: status === 'all'}, `All (${allWords.length})`));
+  const base = allWords.filter((w) => (!wordPos || posGroup(w) === wordPos) &&
+    (status === 'all' || (status === 'learned' ? w.learned : !w.learned)) &&
+    (!cat || w.category === cat) && (!lvl || w.level === lvl) &&
+    (!col || (w.collections || []).includes(Number(col))) &&
+    (!q || w.term.toLowerCase().includes(q) || w.translation.toLowerCase().includes(q)));
+  const counts = {};
+  for (const w of allWords) counts[posGroup(w)] = (counts[posGroup(w)] || 0) + 1;
+  segment($('f-pos'), [['', 'All', allWords.length],
+      ...POS_GROUPS.filter(([key]) => counts[key]).map(([key, label]) => [key, label, counts[key]])],
+    wordPos, (value) => { wordPos = value; renderWords(); });
+  const used = new Set(base.map(firstLetter));
+  if (wordLetter && !used.has(wordLetter)) wordLetter = '';
+  segment($('f-alpha'), [['', 'All', base.length],
+      ...LETTERS.map((c) => [c, c, null, !used.has(c)]), ...(used.has('#') ? [['#', '#']] : [])],
+    wordLetter, (value) => { wordLetter = value; renderWords(); });
+  const shown = base.filter((w) => !wordLetter || firstLetter(w) === wordLetter);
+  applyWordsPanel();   // the collapsed panel shows which filters are in force
+  $('words-list').replaceChildren(...shown.map(wordCard));
+  if (!shown.length) $('words-list').append(h('div', {class: 'empty', style: 'grid-column:1/-1'},
+    allWords.length ? 'Nothing matches these filters.'
+                    : 'Your vocabulary is empty. Add a word above, or create a lesson on the Upload page.'));
+}
+/* While hundreds of cards are on their way, show where they will go: an empty
+   screen looks like “nothing found”, and 900 words take a noticeable moment. */
+function showSkeleton(box, count = 8) {
+  box.replaceChildren(...Array.from({length: count}, () => h('div', {class: 'skeleton'})));
+  box.setAttribute('aria-busy', 'true');
+}
+
+loaders.words = async () => {
+  if (!allWords.length) showSkeleton($('words-list'));
+  await refreshStats(); fillFilters();
+  try {
+    allWords = (await api('/api/words')).words;
+    allWords.sort((a, b) => a.term.localeCompare(b.term, 'en', {sensitivity: 'base'}));
+    renderWords();
+    if (!$('cat-panel').hidden) renderCategories();
+  } catch (err) {
+    // A separate error state: otherwise a server failure looks like an empty vocabulary
+    $('words-list').replaceChildren(h('div', {class: 'empty', style: 'grid-column:1/-1'},
+      h('div', null, errorText(err)),
+      h('button', {class: 'btn', type: 'button', style: 'margin-top:12px',
+        onclick: () => loaders.words()}, 'Try again')));
+  } finally { $('words-list').removeAttribute('aria-busy'); }
+};
+['f-search', 'f-category', 'f-level', 'f-collection', 'f-status']
+  .forEach((id) => $(id).addEventListener('input', renderWords));
+$('word-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const term = $('w-term').value.trim();
+  if (!term) return;
+  $('w-error').hidden = true; $('w-note').textContent = '';
+  $('w-submit').disabled = true; $('w-submit').textContent = 'Creating…';
+  try {
+    const r = await api('/api/words', {body: {term}});
+    $('w-term').value = '';
+    await loaders.words();
+    revealWord(r.term);
+    $('w-note').textContent = r.existed ? `“${r.term}” was already in your vocabulary`
+      : (r.added || []).length ? `Also added: ${r.added.join(', ')}` : '';
+  } catch (err) { showError($('w-error'), err); }
+  finally { $('w-submit').disabled = false; $('w-submit').textContent = 'Add card'; }
+});
+$('w-term').addEventListener('input', () => { $('w-note').textContent = ''; $('w-error').hidden = true; });
+
+// ---------- Categories ----------
+let categories = [], fallback = 'Other';
+function renderCategories() {
+  $('cat-list').replaceChildren(...categories.map((c) => {
+    const field = h('input', {type: 'text', value: c.name, 'aria-label': 'Category name'});
+    const save = async () => {
+      const name = field.value.trim();
+      if (!name || name === c.name) { field.value = c.name; return; }
+      $('cat-error').hidden = true;
+      try { await applyCategories(await api('/api/categories/' + c.id, {body: {name}})); }
+      catch (err) { field.value = c.name; showError($('cat-error'), err); }
+    };
+    field.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); field.blur(); } });
+    field.addEventListener('blur', save);
+    const isFallback = c.name.toLowerCase() === fallback.toLowerCase();
+    return h('div', {class: 'cat-row'}, field,
+      h('span', {class: 'muted small'}, `${c.words} ${c.words === 1 ? 'card' : 'cards'}`),
+      h('button', {class: 'btn danger sm', type: 'button', disabled: isFallback,
+        title: isFallback ? 'Cards from deleted categories move here' : '', onclick: async () => {
+        $('cat-error').hidden = true;
+        try {
+          const res = await api('/api/categories/' + c.id, {method: 'DELETE'});
+          await applyCategories(res);
+          showUndo(`Category “${c.name}” deleted.`
+            + (c.words ? ` Its ${c.words} ${c.words === 1 ? 'card' : 'cards'} moved to “${fallback}”.` : ''),
+            res.undo, async () => applyCategories(await api('/api/categories')));
+        } catch (err) { showError($('cat-error'), err); }
+      }}, 'Delete category'));
+  }));
+  if (!categories.length) $('cat-list').append(h('div', {class: 'muted small'}, 'No categories yet.'));
+}
+async function applyCategories(data) {
+  categories = data.categories;
+  if (data.fallback) fallback = data.fallback;
+  meta.categories = categories.map((c) => c.name);
+  renderCategories(); fillFilters();
+  await loaders.words();
+}
+$('cat-toggle').addEventListener('click', async () => {
+  const panel = $('cat-panel');
+  panel.hidden = !panel.hidden;
+  $('cat-toggle').classList.toggle('primary', !panel.hidden);
+  if (!panel.hidden) {
+    $('cat-error').hidden = true;
+    try {
+      const data = await api('/api/categories');
+      categories = data.categories; fallback = data.fallback || fallback; renderCategories();
+    } catch (err) { showError($('cat-error'), err); }
+  }
+});
+let collections = [];
+function renderCollections() {
+  $('col-list').replaceChildren(...collections.map((c) => {
+    const field = h('input', {type: 'text', value: c.name, 'aria-label': 'Collection name'});
+    const save = async () => {
+      const name = field.value.trim();
+      if (!name || name === c.name) { field.value = c.name; return; }
+      $('col-error').hidden = true;
+      try { await applyCollections(await api('/api/collections/' + c.id, {body: {name}})); }
+      catch (err) { field.value = c.name; showError($('col-error'), err); }
+    };
+    field.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); field.blur(); } });
+    field.addEventListener('blur', save);
+    return h('div', {class: 'cat-row'}, field,
+      h('span', {class: 'muted small'}, `${c.words} ${c.words === 1 ? 'word' : 'words'}`),
+      h('button', {class: 'btn danger sm', type: 'button', onclick: async () => {
+        $('col-error').hidden = true;
+        try {
+          const res = await api('/api/collections/' + c.id, {method: 'DELETE'});
+          await applyCollections(res);
+          showUndo(`Collection “${c.name}” deleted. Its words stay in your vocabulary.`,
+            res.undo, async () => applyCollections(await api('/api/collections')));
+        } catch (err) { showError($('col-error'), err); }
+      }}, 'Delete collection'));
+  }));
+  if (!collections.length) $('col-list').append(h('div', {class: 'muted small'},
+    'No collections yet. Create one below, then add words to it from their cards.'));
+}
+async function applyCollections(data) {
+  collections = data.collections;
+  meta.collections = collections;
+  renderCollections(); fillFilters();
+  await loaders.words();
+}
+$('col-toggle').addEventListener('click', async () => {
+  const panel = $('col-panel');
+  panel.hidden = !panel.hidden;
+  $('col-toggle').classList.toggle('primary', !panel.hidden);
+  if (!panel.hidden) {
+    $('col-error').hidden = true;
+    try { collections = (await api('/api/collections')).collections; renderCollections(); }
+    catch (err) { showError($('col-error'), err); }
+  }
+});
+$('col-add').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const name = $('col-name').value.trim();
+  if (!name) return;
+  $('col-error').hidden = true;
+  try { await applyCollections(await api('/api/collections', {body: {name}})); $('col-name').value = ''; }
+  catch (err) { showError($('col-error'), err); }
+});
+$('cat-add').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const name = $('cat-name').value.trim();
+  if (!name) return;
+  $('cat-error').hidden = true;
+  try { await applyCategories(await api('/api/categories', {body: {name}})); $('cat-name').value = ''; }
+  catch (err) { showError($('cat-error'), err); }
+});
+
+// ---------- Review ----------
+const SIDES = [['en', 'English'], ['uk', 'Ukrainian'], ['random', 'Random']];
+let reviewSide = 'en', reviewCollection = '', reviewPos = '', reviewLevel = '', reviewActions = null;
+try { reviewSide = localStorage.getItem('reviewSide') || 'en'; } catch (e) {}
+
+/** The front of the card. */
+function reviewFront(w, side) {
+  if (side === 'uk') return h('div', null, h('div', {class: 'term'}, w.translation));
+  return h('div', null,
+    h('div', {class: 'term'}, w.term, ' ', speakButton(w.term)),
+    h('div', {class: 'ipa'}, w.transcription));
+}
+/** The back: what the front did not show, plus the details. */
+/* Related words on the back of the card. Not clickable: a click would take
+   you out of the review, and here they are only there to be seen alongside. */
+function relatedList(w, key, label) {
+  const items = w[key] || [];
+  if (!items.length) return null;
+  return h('div', {style: 'margin-top:14px'},
+    h('span', {class: 'label'}, label),
+    h('div', {class: 'family'}, items.map((rel) =>
+      h('span', {class: 'fam flat', title: rel.translation_uk || ''},
+        h('span', null, rel.term),
+        rel.part_of_speech && h('span', {class: 'pos'}, rel.part_of_speech)))));
+}
+function reviewBack(w, side) {
+  const detail = [
+    w.forms && h('div', {class: 'ipa', style: 'margin-top:6px'}, 'Forms: ', w.forms),
+    w.definition && h('p', {class: 'muted', style: 'margin-top:8px'}, w.definition),
+    examplesList(w.examples),
+    relatedList(w, 'family', 'Word family'),
+    relatedList(w, 'synonyms', 'Synonyms'),
+    w.note && h('div', {class: 'note small', style: 'margin-top:12px'}, w.note)];
+  if (side === 'uk') return h('div', {class: 'flip'},
+    h('div', {class: 'term'}, w.term, ' ', speakButton(w.term)),
+    h('div', {class: 'ipa'}, w.transcription, ' ', h('span', {class: 'pos'}, w.part_of_speech)),
+    ...detail);
+  return h('div', {class: 'flip'},
+    h('div', {class: 'term'}, w.translation), ...detail);
+}
+
+$('rv-collection').addEventListener('change', (e) => {
+  reviewCollection = e.target.value;
+  loaders.review();
+});
+$('rv-pos').addEventListener('change', (e) => {
+  reviewPos = e.target.value;
+  loaders.review();
+});
+$('rv-level').addEventListener('change', (e) => {
+  reviewLevel = e.target.value;
+  loaders.review();
+});
+// Keys: space shows the answer, 1 and 2 act on the card, arrows flip through
+document.addEventListener('keydown', (e) => {
+  if (!$('review').classList.contains('on') || !reviewActions) return;
+  if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) return;
+  if (e.key === 'ArrowLeft' && reviewActions.move) { e.preventDefault(); reviewActions.move(-1); }
+  else if (e.key === 'ArrowRight' && reviewActions.move) { e.preventDefault(); reviewActions.move(1); }
+  else if ((e.key === ' ' || e.key === 'Enter') && reviewActions.flip) { e.preventDefault(); reviewActions.flip(); }
+  else if (e.key === '1' && reviewActions.act) { e.preventDefault(); reviewActions.act(); }
+  else if (e.key === '2' && reviewActions.later) { e.preventDefault(); reviewActions.later(); }
+});
+
+/* Swiping on a phone flips cards like the arrows. Vertical movement is left
+   to scrolling and a short tap to the buttons, so only a clear horizontal
+   gesture counts. The listener sits on #review-stage itself: its contents are
+   redrawn, but the element stays the same. */
+(function enableSwipe() {
+  const stage = $('review-stage');
+  const MIN = 60;           // the shortest gesture that counts, px
+  let x0 = 0, y0 = 0, tracking = false;
+  stage.addEventListener('touchstart', (e) => {
+    tracking = e.touches.length === 1;
+    if (tracking) { x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; }
+  }, {passive: true});
+  stage.addEventListener('touchend', (e) => {
+    if (!tracking || !reviewActions || !reviewActions.move) return;
+    tracking = false;
+    const dx = e.changedTouches[0].clientX - x0, dy = e.changedTouches[0].clientY - y0;
+    if (Math.abs(dx) < MIN || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+    reviewActions.move(dx < 0 ? 1 : -1);   // left is next, right is previous
+  }, {passive: true});
+})();
+
+/* The controls hint. It used to be a line under the card and took up room
+   every time; now it is a “?” that opens on a click — a phone has no hover,
+   so a plain title would not do. */
+function helpTip(browsing) {
+  const tip = h('div', {class: 'help-tip', hidden: true, role: 'tooltip'},
+    h('div', null, h('kbd', null, 'Space'), ' show answer'),
+    h('div', null, h('kbd', null, '1'), browsing ? ' back to study' : ' learned'),
+    ...(browsing ? [] : [h('div', null, h('kbd', null, '2'), ' later')]),
+    h('div', null, h('kbd', null, '←'), h('kbd', null, '→'), ' flip through'),
+    h('div', null, 'Swipe left or right on a phone'));
+  const btn = h('button', {class: 'help-btn', type: 'button', 'aria-expanded': 'false',
+    'aria-label': 'How to use this page',
+    onclick: (e) => {
+      e.stopPropagation();
+      tip.hidden = !tip.hidden;
+      btn.setAttribute('aria-expanded', tip.hidden ? 'false' : 'true');
+    }}, '?');
+  return h('div', {class: 'rv-help'}, tip, btn);
+}
+// One listener for the whole page: a click anywhere else closes an open hint
+document.addEventListener('click', () => {
+  for (const tip of document.querySelectorAll('.help-tip:not([hidden])')) {
+    tip.hidden = true;
+    const btn = tip.parentElement.querySelector('.help-btn');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+});
+
+/* The ladder of pauses, the same as on the server in coach/db.py. Here it only
+   feeds the button label: how long this card's next postponement will be. */
+const POSTPONE_LADDER = [1, 3, 7, 14, 30, 60];
+function nextPause(w) {
+  const days = POSTPONE_LADDER[Math.min(Number(w.reps) || 0, POSTPONE_LADDER.length - 1)];
+  return days === 1 ? 'a day' : days + ' days';
+}
+
+/* The summary on the collapsed panel: what the deck is showing right now. */
+const reviewSummary = () => {
+  const deck = $('rv-collection').selectedOptions[0];
+  const side = SIDES.find(([key]) => key === reviewSide);
+  return [deck ? deck.textContent : 'Deck', side ? side[1] : null,
+          reviewPos ? posLabel(reviewPos) : null, reviewLevel || null].filter(Boolean).join(' · ');
+};
+const applyReviewPanel = setupFilterPanel('rv-panel', 'rv-ftoggle', reviewSummary);
+
+loaders.review = async () => {
+  const stage = $('review-stage');
+  reviewActions = null;
+  segment($('rv-side'), SIDES, reviewSide, (value) => {
+    reviewSide = value;
+    try { localStorage.setItem('reviewSide', value); } catch (err) {}
+    loaders.review();
+  });
+  // Besides the ordinary collections the list holds decks: due today, everything
+  // in study including what is put off, favourites, and learned
+  const keep = $('rv-collection').value;
+  $('rv-collection').replaceChildren(
+    h('option', {value: ''}, `Due today (${meta.due || 0})`),
+    h('option', {value: 'study'}, `Everything in study (${meta.study || 0})`),
+    h('option', {value: 'favorites'}, `★ Favourites (${meta.favorites || 0})`),
+    h('option', {value: 'learned'}, `✓ Learned (${meta.learned || 0})`),
+    ...(meta.collections || []).map((c) => h('option', {value: String(c.id)}, `${c.name} (${c.words})`)));
+  const known = keep === 'favorites' || keep === 'learned' || keep === 'study'
+             || (meta.collections || []).some((c) => String(c.id) === keep);
+  $('rv-collection').value = known ? keep : '';
+  reviewCollection = $('rv-collection').value;
+  const browsing = reviewCollection === 'learned';   // learned cards are not graded, only sent back to study
+
+  // An old running server does not know these decks and quietly returns everything.
+  // Better to say so than to show the wrong deck.
+  if (meta.favorites === undefined && (reviewCollection === 'favorites' || browsing)) {
+    reviewActions = null;
+    return stage.replaceChildren(h('div', {class: 'card'},
+      h('h3', null, 'Restart the app'),
+      h('p', {class: 'muted', style: 'margin:0'},
+        'Favourites and Learned need the newer server code, but the running server is older.'),
+      h('p', {class: 'muted', style: 'margin:6px 0 0'},
+        'Press ', h('kbd', null, 'Ctrl'), ' + ', h('kbd', null, 'C'),
+        ' in the terminal running python web.py, then start it again.')));
+  }
+  const keepPos = $('rv-pos').value;
+  $('rv-pos').replaceChildren(h('option', {value: ''}, 'All'),
+    ...POS_GROUPS.map(([key, label]) => h('option', {value: key}, label)));
+  $('rv-pos').value = keepPos; reviewPos = keepPos;
+  const keepLevel = $('rv-level').value;
+  $('rv-level').replaceChildren(h('option', {value: ''}, 'All'),
+    ...(meta.levels || []).map((lvl) => h('option', {value: lvl}, lvl)));
+  $('rv-level').value = (meta.levels || []).includes(keepLevel) ? keepLevel : '';
+  reviewLevel = $('rv-level').value;
+  applyReviewPanel();   // the collapsed panel's summary has to show the fresh choice
+
+  let cards = [], index = 0, done = 0, postponed = 0;
+
+  // How many cards were put off by hand, shown together with the bring-them-back
+  // button, so nothing postponed is ever lost for good.
+  // postponed is what was put off just now, before is what was already waiting.
+  const before = meta.postponed || 0;
+  const waiting = () => before + postponed;
+  const drawPostponed = () => {
+    const total = waiting();
+    $('rv-postponed').hidden = !total;
+    $('rv-postponed-text').hidden = false;
+    $('rv-postponed-text').textContent = total
+      ? `${total} ${total === 1 ? 'card is' : 'cards are'} postponed`
+        + ' and will come back on their own.'
+      : '';
+  };
+  drawPostponed();
+  $('rv-resume-all').onclick = async () => {
+    $('rv-resume-all').disabled = true;
+    try { await api('/api/review/resume-all', {body: {}}); await refreshStats(); loaders.review(); }
+    catch (err) { showError($('rv-postponed-text'), err); }
+    finally { $('rv-resume-all').disabled = false; }
+  };
+  const sides = new Map();  // so that in Random mode the side stays put when you flip back
+  try {
+    const path = '/api/review' + (reviewCollection ? '?collection=' + reviewCollection : '');
+    cards = (await api(path)).words
+      .filter((w) => !reviewPos || posGroup(w) === reviewPos)
+      .filter((w) => !reviewLevel || w.level === reviewLevel);
+  } catch (err) { return stage.replaceChildren(h('div', {class: 'error'}, 'Error: ' + err.message)); }
+  const total = cards.length;
+  $('rv-shuffle').onclick = () => {
+    for (let i = cards.length - 1; i > 0; i--) {     // Fisher-Yates
+      const j = Math.floor(Math.random() * (i + 1));
+      [cards[i], cards[j]] = [cards[j], cards[i]];
+    }
+    index = 0; show();
+  };
+  $('rv-shuffle').disabled = cards.length < 2;
+
+  const sideFor = (w) => {
+    if (reviewSide !== 'random') return reviewSide;
+    if (!sides.has(w.id)) sides.set(w.id, Math.random() < 0.5 ? 'en' : 'uk');
+    return sides.get(w.id);
+  };
+
+  function show() {
+    refreshStats();
+    drawPostponed();
+    if (!cards.length) {
+      reviewActions = null;
+      const special = reviewCollection === 'favorites' ? 'favourites'
+                    : reviewCollection === 'learned' ? 'learned' : '';
+      const title = total ? (browsing ? 'All of them are back in study' : 'All done!')
+                          : special === 'favourites' ? 'No favourites yet'
+                          : special === 'learned' ? 'Nothing learned yet'
+                          : 'Nothing to review';
+      const summary = [done && `${done} learned`, postponed && `${postponed} put off`]
+        .filter(Boolean).join(', ');
+      const text = total
+        ? (summary ? summary + '.' : `Cards: ${total}.`)
+          + (browsing || special ? '' : ' Come back tomorrow, or switch to Everything in study.')
+        : special === 'favourites'
+          ? 'Tap the star on a card to collect the ones you want to come back to.'
+          : special === 'learned'
+            ? 'Cards you mark as learned appear here, and you can send them back to study.'
+            : waiting()
+              ? `Everything is put off for now. ${waiting()} `
+                + (waiting() === 1 ? 'card' : 'cards')
+                + ' will come back on their own, or bring them back above.'
+              : (reviewCollection || reviewPos || reviewLevel
+                  ? 'Nothing is due today with these filters.'
+                  : 'Add words to your vocabulary and they will show up here.');
+      return stage.replaceChildren(h('div', {class: 'card'},
+        h('h3', null, title), h('p', {class: 'muted', style: 'margin:0'}, text)));
+    }
+    index = (index % cards.length + cards.length) % cards.length;
+    const w = cards[index], side = sideFor(w);
+    const back = reviewBack(w, side);
+    back.hidden = true;
+
+    const move = (step) => { index += step; show(); };
+    // Learned: the card leaves the reviews but stays in the vocabulary.
+    const learned = async () => {
+      reviewActions = null;
+      await api('/api/review/' + w.id, {body: {learned: true}});
+      cards.splice(index, 1); done++;
+      show();
+    };
+    // In the Learned deck it is the other way round: the word goes back to study.
+    const relearn = async () => {
+      reviewActions = null;
+      await api('/api/words/' + w.id, {body: {learned: false}});
+      cards.splice(index, 1); done++;
+      show();
+    };
+    // Later is the person's decision, not automation: the card leaves the queue
+    // for a few days and comes back by itself. Flipping postpones nothing.
+    const later = async () => {
+      reviewActions = null;
+      try { await api('/api/review/' + w.id, {body: {postpone: true}}); }
+      catch (err) { return showError($('rv-postponed-text'), err); }
+      cards.splice(index, 1); postponed++;
+      show();
+    };
+    const corner = (label, title, action, extra) =>
+      h('button', {class: 'btn sm ' + extra, type: 'button', title, onclick: action}, label);
+    const reveal = h('button', {class: 'btn primary', type: 'button', style: 'margin-top:20px',
+      onclick: () => flip()}, 'Show answer');
+    // The same actions again under the answer: after reading the examples there
+    // is no need to scroll back up — on a phone the button is off screen by then.
+    const bottom = h('div', {class: 'row rv-bottom', hidden: true},
+      ...(browsing
+        ? [h('button', {class: 'btn', type: 'button', onclick: relearn}, '↩ Back to study')]
+        : [h('button', {class: 'btn', type: 'button', onclick: later}, `⏳ Later · ${nextPause(w)}`),
+           h('button', {class: 'btn ok', type: 'button', onclick: learned}, '✓ Learned')]));
+    const act = browsing ? relearn : learned;   // the single action on the card
+    function flip() {
+      back.hidden = false; reveal.hidden = true; bottom.hidden = false;
+      reviewActions = browsing ? {act, move} : {act, later, move};
+    }
+    reviewActions = browsing ? {flip, act, move} : {flip, act, later, move};
+
+    const nav = (step, label, title) => h('button', {class: 'btn sm', type: 'button', title,
+      disabled: cards.length < 2, onclick: () => move(step)}, label);
+    stage.replaceChildren(
+      h('div', {class: 'row rv-nav'},
+        nav(-1, '← Previous', 'Previous card, without grading'),
+        h('span', {class: 'muted small'},
+          `Card ${index + 1} of ${cards.length}` + (done ? ` · ${done} done` : '') +
+          (postponed ? ` · ${postponed} put off` : '') +
+          ` · ${$('rv-collection').selectedOptions[0].textContent}` +
+          (reviewPos ? ` · ${posLabel(reviewPos)}` : '') +
+          (reviewLevel ? ` · ${reviewLevel}` : '')),
+        nav(1, 'Next →', 'Next card, without grading')),
+      h('div', {class: 'card'},
+        h('div', {class: 'row rv-top'},
+          h('div', {class: 'row'}, starButton(w), h('span', {class: 'chip lvl'}, w.level),
+            h('span', {class: 'chip'}, w.category)),
+          browsing ? corner('↩ Back to study', 'Return this word to the review rotation', relearn, '')
+                   : h('div', {class: 'row rv-acts'},
+                       corner('⏳ Later', `Put it off for ${nextPause(w)} — it will come back by itself`
+                                          + '. Nothing is postponed unless you press this.', later, ''),
+                       corner('✓ Learned',
+                         'Hide it from reviews — you can bring it back from the Learned collection',
+                         learned, 'ok'))),
+        h('div', {style: 'margin-top:14px'}, reviewFront(w, side)),
+        reveal, back, bottom),
+      helpTip(browsing));
+  }
+  show();
+};
+
+// ---------- Quiz ----------
+loaders.quiz = () => {
+  const stage = $('quiz-stage');
+  const error = h('div', {class: 'error', hidden: true});
+  async function start(kind) {
+    error.hidden = true;
+    let questions;
+    try { questions = (await api('/api/quiz?kind=' + kind)).questions; }
+    catch (err) { return showError(error, err); }
+    let index = 0, score = 0;
+    function show() {
+      if (index >= questions.length) {
+        return stage.replaceChildren(h('div', {class: 'card'},
+          h('h3', null, `Score: ${score} of ${questions.length}`),
+          h('button', {class: 'btn primary', type: 'button', onclick: loaders.quiz}, 'Try again')));
+      }
+      const q = questions[index];
+      const nextBtn = h('button', {class: 'btn primary', type: 'button', hidden: true, style: 'margin-top:18px',
+        onclick: () => { index++; show(); }}, index + 1 < questions.length ? 'Next' : 'Result');
+      const options = h('div', {class: 'options'}, q.options.map((opt) =>
+        h('button', {class: 'btn', type: 'button', onclick: (e) => {
+          if (opt === q.answer) score++; else e.target.classList.add('wrong');
+          options.querySelectorAll('button').forEach((b) => {
+            b.disabled = true; if (b.textContent === q.answer) b.classList.add('right'); });
+          nextBtn.hidden = false; nextBtn.focus();
+        }}, opt)));
+      stage.replaceChildren(
+        h('div', {class: 'progress'}, h('i', {style: `width:${(index / questions.length) * 100}%`})),
+        h('div', {class: 'card'},
+          h('div', {class: 'muted small'}, `Question ${index + 1} of ${questions.length}`),
+          h('div', {class: 'term', style: kind === 'gap' ? 'font-size:21px;margin-top:10px' : 'margin-top:10px'}, q.prompt),
+          h('div', {class: 'ipa'}, q.hint), options, nextBtn));
+    }
+    show();
+  }
+  stage.replaceChildren(h('div', {class: 'card'},
+    h('h3', null, 'Pick a quiz type'),
+    h('div', {class: 'row', style: 'justify-content:center;margin-top:14px'},
+      h('button', {class: 'btn primary', type: 'button', onclick: () => start('choice')}, 'Choose the translation'),
+      h('button', {class: 'btn primary', type: 'button', onclick: () => start('gap')}, 'Fill the gap')),
+    error));
+};
+
+// ---------- Coach ----------
+const MARK = '--- Feedback ---';
+let chatBusy = false, chatStarted = false;
+function chatAdd(node) { $('chat-list').append(node); node.scrollIntoView({block: 'end'}); }
+function chatCoach(text) {
+  const cut = text.indexOf(MARK);
+  const talk = (cut === -1 ? text : text.slice(0, cut)).trim();
+  const notes = cut === -1 ? '' : text.slice(cut + MARK.length).trim();
+  chatAdd(h('div', {class: 'msg coach'},
+    talk && h('div', {class: 'bubble'}, talk, ' ', speakButton(talk)),
+    notes && h('div', {class: 'note'}, h('b', null, 'Feedback'), notes)));
+  if (talk && $('chat-voice').checked) speak(talk);
+}
+async function chatCall(path, body) {
+  const typing = h('div', {class: 'typing'}, 'Coach is typing…');
+  chatAdd(typing); chatBusy = true; $('chat-send').disabled = $('chat-new').disabled = true;
+  try { chatCoach((await api(path, {body: body || {}})).reply); }
+  catch (err) { chatAdd(h('div', {class: 'error', style: 'align-self:center'}, 'Error: ' + err.message)); }
+  finally {
+    typing.remove(); chatBusy = false;
+    $('chat-send').disabled = $('chat-new').disabled = false; $('chat-input').focus();
+  }
+}
+function chatStart() { chatStarted = true; $('chat-list').replaceChildren(); chatCall('/api/start'); }
+loaders.chat = () => {
+  if (chatStarted) return;
+  $('chat-list').replaceChildren(h('div', {class: 'empty'},
+    h('p', null, 'The coach will say hello and ask the first question.'),
+    h('button', {class: 'btn primary', type: 'button', onclick: chatStart}, 'Start the conversation')));
+};
+$('chat-new').addEventListener('click', chatStart);
+$('chat-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const text = $('chat-input').value.trim();
+  if (!text || chatBusy) return;
+  if (!chatStarted) { chatStarted = true; $('chat-list').replaceChildren(); }
+  $('chat-voice-note').textContent = '';
+  $('chat-input').value = ''; $('chat-input').style.height = 'auto';
+  chatAdd(h('div', {class: 'msg me'}, h('div', {class: 'bubble'}, text)));
+  chatCall('/api/chat', {text});
+});
+$('chat-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('chat-form').requestSubmit(); }
+});
+$('chat-input').addEventListener('input', (e) => {
+  e.target.style.height = 'auto'; e.target.style.height = e.target.scrollHeight + 'px';
+});
+
+// Speech recognition (Chrome, Edge)
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+let recognition = null, listening = false;
+function micStart() {
+  if (chatBusy) return;
+  if ('speechSynthesis' in window) speechSynthesis.cancel();
+  recognition = new Recognition();
+  recognition.lang = 'en-GB'; recognition.interimResults = true; recognition.continuous = false;
+  const before = $('chat-input').value.trim();
+  recognition.onresult = (e) => {
+    const said = Array.from(e.results).map((r) => r[0].transcript).join(' ');
+    $('chat-input').value = (before + ' ' + said).trim();
+  };
+  recognition.onerror = (e) => {
+    const reasons = {'not-allowed': 'no microphone access — allow it in the browser',
+                     'no-speech': 'nothing was heard, try again', 'network': 'no connection for recognition'};
+    $('chat-voice-note').textContent = '· Microphone: ' + (reasons[e.error] || e.error);
+  };
+  recognition.onend = () => {
+    listening = false; $('chat-mic').classList.remove('rec'); $('chat-mic').textContent = '🎤';
+    if ($('chat-input').value.trim() && $('chat-input').value.trim() !== before) $('chat-form').requestSubmit();
+  };
+  $('chat-voice-note').textContent = '· Listening… speak in English';
+  listening = true; $('chat-mic').classList.add('rec'); $('chat-mic').textContent = '⏹';
+  recognition.start();
+}
+if (Recognition) {
+  $('chat-mic').addEventListener('click', () => (listening ? recognition.stop() : micStart()));
+} else {
+  $('chat-mic').disabled = true;
+  $('chat-mic').title = 'Speech recognition works in Chrome and Edge';
+  $('chat-voice-note').textContent = '· The microphone is not available in this browser — open the page in Chrome or Edge';
+}
+try { $('chat-voice').checked = localStorage.getItem('voice') === '1'; } catch (e) {}
+$('chat-voice').addEventListener('change', (e) => {
+  try { localStorage.setItem('voice', e.target.checked ? '1' : '0'); } catch (err) {}
+  if (!e.target.checked && 'speechSynthesis' in window) speechSynthesis.cancel();
+});
+
+// ---------- Offline ----------
+function showOffline() {
+  const box = $('offline');
+  if (!box) return;
+  const waiting = pending().length;
+  const off = !navigator.onLine || staleData;
+  box.hidden = !off && !waiting;
+  box.textContent = off
+    ? (waiting ? `Offline — ${waiting} change${waiting > 1 ? 's' : ''} waiting to be saved`
+               : 'Offline — showing the last saved copy')
+    : `Reconnecting — ${waiting} change${waiting > 1 ? 's' : ''} to send`;
+}
+// flushPending updates the badge itself — it is not redrawn a second time,
+// so the message about changes that could not be saved is not wiped out.
+window.addEventListener('online', async () => { await flushPending(); refreshStats(); });
+window.addEventListener('offline', showOffline);
+
+/* The service worker caches the page and the data so the app opens even when
+   the laptop is off. It only works on https or localhost — on a phone that
+   means the Tailscale address. */
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    // The server fills in the build stamp: after an interface change the worker's
+    // address changes, the browser sees a new file and rebuilds the shell cache.
+    const build = document.documentElement.dataset.build || 'dev';
+    navigator.serviceWorker.register('/sw.js?v=' + encodeURIComponent(build))
+      .catch(() => { /* http, or private mode */ });
+  });
+}
+
+// ---------- Start ----------
+// The address wins over browser storage: a link has to open what it names,
+// and without one, the view you were in last time.
+let first = 'materials';
+try { first = localStorage.getItem('view') || first; } catch (e) {}
+showOffline();
+flushPending();
+refreshStats()
+  .catch(() => {})                       // with no network we start from the cache
+  .then(() => (routeFromHash() ? applyRoute()
+                               : openView(VIEWS.includes(first) ? first : 'materials')));
+
+// ---------- Assistant ----------
+/* A chat that can change the vocabulary. The model does not edit the database
+   directly: it calls the tools in coach/tools.py, and those refuse to write
+   until the person presses Confirm. This file only draws the exchange — the
+   lock lives on the server, so closing the tab does not unlock anything. */
+
+let asBusy = false, asStarted = false, asWrites = false;
+
+function asAdd(node) { $('as-list').append(node); node.scrollIntoView({block: 'end'}); }
+
+const ACTION_WORDS = {card: 'added', collection: 'new collection', moved: 'moved',
+                      level: 'level', deleted: 'deleted'};
+
+/** The list of what actually changed, built from the server's answer rather
+    than from the model's words — so the report cannot claim work it skipped. */
+function asReport(actions) {
+  if (!actions || !actions.length) return null;
+  return h('div', {class: 'as-done'},
+    h('b', null, `Done: ${actions.length} ${actions.length === 1 ? 'change' : 'changes'}`),
+    h('ul', null, ...actions.map((a) =>
+      h('li', null, `${ACTION_WORDS[a.kind] || a.kind}: ${a.detail}`))));
+}
+
+/** What the assistant claimed but the database does not back up. Built on the
+    server by looking every change up again, so it cannot be talked around. */
+function asProblems(problems) {
+  if (!problems || !problems.length) return null;
+  return h('div', {class: 'as-problem'},
+    h('b', null, `${problems.length} ${problems.length === 1 ? 'change did' : 'changes did'} not land`),
+    h('ul', null, ...problems.map((p) => h('li', null, `${p.what} — ${p.why}`))));
+}
+
+/** The open plan. It is kept in the database, so an unfinished job survives a
+    new session, a reload and a restart of the server. */
+function asDrawPlan(plan) {
+  const box = $('as-plan');
+  if (!plan || !plan.total || !plan.pending) { box.hidden = true; return; }
+  box.hidden = false;
+  $('as-plan-text').textContent =
+    `Plan: ${plan.done} of ${plan.total} done, ${plan.pending} left`
+    + (plan.failed ? `, ${plan.failed} could not be done` : '');
+}
+
+/** The standing rules, remembered between sessions. */
+function asDrawNotes(notes) {
+  const toggle = $('as-notes-toggle'), box = $('as-notes');
+  const list = notes || [];
+  toggle.hidden = !list.length;
+  if (!list.length) { box.hidden = true; return; }
+  toggle.textContent = `Remembered (${list.length})`;
+  box.replaceChildren(
+    h('b', null, 'Rules the assistant keeps between sessions'),
+    h('ul', null, ...list.map((n) => h('li', null, n.note))));
+}
+
+$('as-notes-toggle').onclick = () => {
+  const box = $('as-notes');
+  box.hidden = !box.hidden;
+  $('as-notes-toggle').setAttribute('aria-expanded', box.hidden ? 'false' : 'true');
+};
+
+/** Confirm turns the write tools on for the rest of the session. */
+function asGate() {
+  const button = h('button', {class: 'btn primary', type: 'button'}, 'Confirm — let it write');
+  const gate = h('div', {class: 'as-gate'},
+    h('span', {class: 'muted small'}, 'Writing is locked. Nothing has changed yet.'), button);
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      await api('/api/assistant/confirm', {body: {}});
+      asWrites = true;
+      asSetMode();
+      gate.replaceChildren(h('span', {class: 'muted small'},
+        'Writing is on. Tell the assistant to go ahead.'));
+    } catch (err) { button.disabled = false; showError(gate, err); }
+  };
+  return gate;
+}
+
+function asSetMode() {
+  const label = $('as-mode');
+  label.textContent = asWrites
+    ? 'Writing is on for this session'
+    : 'Reading only — nothing is written until you confirm';
+  label.classList.toggle('live', asWrites);
+}
+
+async function asSend(text) {
+  asAdd(h('div', {class: 'msg me'}, h('div', {class: 'bubble'}, text)));
+  const typing = h('div', {class: 'typing'}, 'Working…');
+  asAdd(typing); asBusy = true; $('as-send').disabled = $('as-new').disabled = true;
+  try {
+    const res = await api('/api/assistant', {body: {text}});
+    asWrites = !!res.writes_allowed; asSetMode();
+    // Only the newest message carries the gate: one Confirm button on screen,
+    // not one under every reply.
+    $('as-list').querySelectorAll('.as-gate').forEach((old) => old.remove());
+    asAdd(h('div', {class: 'msg coach'},
+      h('div', {class: 'bubble'}, res.text),
+      asReport(res.actions),
+      asProblems(res.problems),
+      asWrites ? null : asGate()));
+    asDrawPlan(res.plan);
+    asDrawNotes(res.notes);
+    if (res.actions && res.actions.length) { refreshStats(); allWords = []; }
+  } catch (err) {
+    asAdd(h('div', {class: 'error', style: 'align-self:center'}, errorText(err)));
+  } finally {
+    typing.remove(); asBusy = false;
+    $('as-send').disabled = $('as-new').disabled = false; $('as-input').focus();
+  }
+}
+
+// One click carries on from the step the assistant stopped at.
+$('as-continue').onclick = () => {
+  if (asBusy) return;
+  if (!asStarted) { asStarted = true; $('as-list').replaceChildren(); }
+  asSend('Continue from where you stopped.');
+};
+
+$('as-plan-drop').onclick = async () => {
+  try {
+    const res = await api('/api/assistant/plan/clear', {body: {}});
+    asDrawPlan(res.plan);
+    showUndo('The plan was dropped.', res.undo, asLoadState);
+  } catch (err) { asAdd(h('div', {class: 'error', style: 'align-self:center'}, errorText(err))); }
+};
+
+/** The plan and the rules come from the database, not from this session, so
+    they have to be read back whenever the tab is opened. */
+async function asLoadState() {
+  try {
+    const res = await api('/api/assistant/state');
+    asWrites = !!res.writes_allowed; asSetMode();
+    asDrawPlan(res.plan); asDrawNotes(res.notes);
+  } catch (e) { /* offline: the tab still works, just without the plan */ }
+}
+
+loaders.assistant = () => {
+  asLoadState();
+  if (asStarted) return;
+  $('as-list').replaceChildren(h('div', {class: 'empty'},
+    h('p', null, 'Describe the task in your own words. The assistant checks the '
+                 + 'vocabulary first and shows a plan; nothing is written until you confirm.'),
+    h('p', {class: 'muted small'},
+      'For example: “check whether these words are in the vocabulary and add '
+      + 'the missing ones to a new Travel collection”.')));
+};
+
+$('as-new').addEventListener('click', async () => {
+  // The lock lives on the server, so the screen is only cleared once the
+  // server has actually forgotten the session — otherwise the old one would
+  // keep running with writing still on.
+  try {
+    await api('/api/assistant/reset', {body: {}});
+  } catch (err) {
+    return asAdd(h('div', {class: 'error', style: 'align-self:center'},
+      errorText(err) + ' The previous session is still open.'));
+  }
+  asStarted = false; asWrites = false; asSetMode();
+  $('as-list').replaceChildren(); loaders.assistant();
+});
+
+$('as-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const text = $('as-input').value.trim();
+  if (!text || asBusy) return;
+  if (!asStarted) { asStarted = true; $('as-list').replaceChildren(); }
+  $('as-input').value = ''; $('as-input').style.height = 'auto';
+  asSend(text);
+});
+$('as-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('as-form').requestSubmit(); }
+});
+$('as-input').addEventListener('input', (e) => {
+  e.target.style.height = 'auto'; e.target.style.height = e.target.scrollHeight + 'px';
+});

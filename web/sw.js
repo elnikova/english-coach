@@ -1,0 +1,123 @@
+/* The service worker keeps the app usable while the laptop is off. The page
+   comes from the cache at once; data is fetched from the network first and,
+   when there is none, from the last saved snapshot. Nothing has to be
+   downloaded by hand: the cache fills itself while you use the app online. */
+
+/* The version is not taken from this line but from the files themselves: the
+   page asks for /sw.js?v=<build stamp>, so after any interface change the
+   browser sees a new worker and rebuilds the shell cache. */
+const BUILD = new URL(self.location.href).searchParams.get('v') || 'dev';
+const VERSION = 'coach-' + BUILD;
+const SHELL = VERSION + '-shell';   // page, styles, script, manifest
+const DATA = VERSION + '-data';     // /api responses
+
+const SHELL_PATHS = ['/', '/app.css', '/app.js', '/manifest.json'];
+// What is kept offline. /api/review is not cached on its own: the deck is
+// built from /api/words, or every filter would be a separate cache entry.
+const DATA_PATHS = ['/api/stats', '/api/words', '/api/collections',
+                    '/api/materials', '/api/categories'];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil((async () => {
+    const cache = await caches.open(SHELL);
+    await cache.addAll(SHELL_PATHS);
+    self.skipWaiting();
+  })());
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    // Drop the caches of earlier versions so they do not pile up
+    for (const name of await caches.keys()) {
+      if (!name.startsWith(VERSION)) await caches.delete(name);
+    }
+    await self.clients.claim();
+  })());
+});
+
+/* The shell: served from the cache at once, with a fresh copy quietly stored for next time. */
+async function shellFirst(request, key) {
+  const cache = await caches.open(SHELL);
+  const cached = await cache.match(key);
+  const fresh = fetch(request).then((response) => {
+    if (response.ok) cache.put(key, response.clone());
+    return response;
+  }).catch(() => null);
+  return cached || (await fresh) || new Response('Offline', {status: 503});
+}
+
+/* Mark answers built from the cache: that is how the page knows it is showing
+   a snapshot, even before the browser has flipped navigator.onLine.
+   The headers are rebuilt so the server's Content-Encoding is not carried over. */
+async function fromCache(response) {
+  return new Response(await response.blob(), {
+    status: 200,
+    headers: {'Content-Type': 'application/json; charset=utf-8', 'X-Coach-Cache': '1'},
+  });
+}
+
+/* Data: network first, because it changes; with no network, the last snapshot. */
+async function dataFirst(request, url) {
+  const cache = await caches.open(DATA);
+  try {
+    const response = await fetch(request);
+    if (response.ok && DATA_PATHS.includes(url.pathname)) {
+      cache.put(url.pathname, response.clone());
+    }
+    return response;
+  } catch (error) {
+    const cached = await cache.match(url.pathname);
+    if (cached) return fromCache(cached);
+    if (url.pathname === '/api/review') return reviewFromCache(url, cache);
+    return new Response(JSON.stringify({error: 'offline'}),
+      {status: 503, headers: {'Content-Type': 'application/json'}});
+  }
+}
+
+/* The review deck without a server: take the saved vocabulary and repeat the
+   same selection the server makes — learned apart, favourites apart, the rest
+   by their due date. */
+async function reviewFromCache(url, cache) {
+  const snapshot = await cache.match('/api/words');
+  if (!snapshot) {
+    return new Response(JSON.stringify({error: 'offline'}),
+      {status: 503, headers: {'Content-Type': 'application/json'}});
+  }
+  const {words} = await snapshot.json();
+  const scope = url.searchParams.get('collection') || '';
+  const today = new Date().toISOString().slice(0, 10);
+  let deck;
+  if (scope === 'favorites') {
+    deck = words.filter((w) => w.favorite && !w.learned);
+  } else if (scope === 'learned') {
+    deck = words.filter((w) => w.learned);
+  } else if (scope === 'study') {
+    deck = words.filter((w) => !w.learned);
+  } else {
+    deck = words.filter((w) => !w.learned && (!w.due || w.due <= today));
+    if (scope) deck = deck.filter((w) => (w.collections || []).includes(Number(scope)));
+  }
+  return new Response(JSON.stringify({words: deck, offline: true}),
+    {headers: {'Content-Type': 'application/json', 'X-Coach-Cache': '1'}});
+}
+
+self.addEventListener('fetch', (event) => {
+  const {request} = event;
+  if (request.method !== 'GET') return;            // the page sends changes itself
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname === '/api/export') return;      // a file download always comes from the server
+
+  if (request.mode === 'navigate' || url.pathname === '/' || url.pathname === '/index.html') {
+    return event.respondWith(shellFirst(request, '/'));
+  }
+  if (url.pathname === '/app.css' || url.pathname === '/app.js') {
+    return event.respondWith(shellFirst(request, url.pathname));
+  }
+  if (url.pathname.startsWith('/api/')) {
+    return event.respondWith(dataFirst(request, url));
+  }
+  if (url.pathname === '/manifest.json') {
+    return event.respondWith(caches.match(url.pathname).then((r) => r || fetch(request)));
+  }
+});

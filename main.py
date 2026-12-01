@@ -1,4 +1,4 @@
-"""English Coach — консольний діалог. Запуск: python main.py"""
+"""English Coach — the console conversation. Run it with: python main.py"""
 
 import sys
 

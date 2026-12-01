@@ -1,20 +1,23 @@
-"""База даних SQLite: матеріали, словник, інтервальне повторення."""
+"""SQLite database: materials, vocabulary and spaced repetition."""
 
 import json
+import secrets
 import sqlite3
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 DEFAULT_CATEGORIES = [
     "Code review", "Stand-up & meetings", "Interview", "Debugging",
     "Architecture", "DevOps", "Documentation", "Everyday", "Business", "Other",
 ]
-FALLBACK_CATEGORY = "Other"  # сюди переносимо слова з видаленої категорії
+FALLBACK_CATEGORY = "Other"  # words from a deleted category move here
 
 DATA = Path(__file__).resolve().parent.parent / "data"
 DB = DATA / "coach.db"
 UPLOADS = DATA / "uploads"
+BACKUPS = DATA / "backups"
+KEEP_BACKUPS = 7  # how many daily copies of the database to keep
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS materials (
@@ -23,8 +26,8 @@ CREATE TABLE IF NOT EXISTS materials (
     source_type TEXT NOT NULL,          -- text | image | pdf | file | files
     source_text TEXT DEFAULT '',
     file_name TEXT DEFAULT '',
-    lesson TEXT NOT NULL,               -- JSON уроку, який згенерував агент
-    notes TEXT DEFAULT '',              -- власні нотатки користувача
+    lesson TEXT NOT NULL,               -- JSON of the lesson the agent generated
+    notes TEXT DEFAULT '',              -- the user's own notes
     created_at TEXT DEFAULT (datetime('now', 'localtime'))
 );
 CREATE TABLE IF NOT EXISTS categories (
@@ -42,23 +45,50 @@ CREATE TABLE IF NOT EXISTS word_collections (
     collection_id INTEGER NOT NULL,
     PRIMARY KEY (word_id, collection_id)
 );
+CREATE TABLE IF NOT EXISTS agent_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,                -- one step of the assistant's plan
+    status TEXT NOT NULL DEFAULT 'pending',   -- pending | done | failed
+    result TEXT DEFAULT '',             -- what came of it, in the agent's words
+    created_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+CREATE TABLE IF NOT EXISTS agent_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    note TEXT NOT NULL UNIQUE,          -- a standing rule the assistant keeps between sessions
+    created_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+CREATE TABLE IF NOT EXISTS trash (
+    token TEXT PRIMARY KEY,             -- one-time key behind the Undo button
+    kind TEXT NOT NULL,                 -- word | material | category | collection
+    payload TEXT NOT NULL,              -- JSON of everything needed to restore it
+    at TEXT DEFAULT (datetime('now', 'localtime'))
+);
+CREATE TABLE IF NOT EXISTS activity (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    day TEXT NOT NULL,                  -- YYYY-MM-DD in local time
+    action TEXT NOT NULL,               -- learned | postponed | resumed
+    word_id INTEGER,
+    at TEXT DEFAULT (datetime('now', 'localtime'))
+);
 CREATE TABLE IF NOT EXISTS words (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     term TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    term_key TEXT DEFAULT '',            -- term without case, articles or hyphens: duplicate lookup
     transcription TEXT DEFAULT '',
     part_of_speech TEXT DEFAULT '',
-    forms TEXT DEFAULT '',              -- основні форми слова
+    forms TEXT DEFAULT '',              -- the main forms of the word
     translation TEXT DEFAULT '',
     definition TEXT DEFAULT '',
     level TEXT DEFAULT 'B1',
     category TEXT DEFAULT 'Other',
     examples TEXT DEFAULT '[]',         -- JSON: [{"en": ..., "uk": ...}]
-    family TEXT DEFAULT '[]',           -- JSON: споріднені слова інших частин мови
-    synonyms TEXT DEFAULT '[]',         -- JSON: синоніми
-    note TEXT DEFAULT '',               -- власна нотатка до слова
+    family TEXT DEFAULT '[]',           -- JSON: related words in other parts of speech
+    synonyms TEXT DEFAULT '[]',         -- JSON: synonyms
+    note TEXT DEFAULT '',               -- the user's own note on the word
     material_id INTEGER,
-    learned INTEGER DEFAULT 0,          -- 1 = вивчено: картка не показується в повтореннях
-    reps INTEGER DEFAULT 0,             -- скільки разів поспіль згадано
+    learned INTEGER DEFAULT 0,          -- 1 = learned: the card is out of the review deck
+    favorite INTEGER DEFAULT 0,         -- 1 = favourite: its own deck in reviews
+    reps INTEGER DEFAULT 0,             -- how many times in a row it was put off
     interval_days REAL DEFAULT 0,
     ease REAL DEFAULT 2.5,
     due TEXT DEFAULT (date('now', 'localtime')),
@@ -66,19 +96,38 @@ CREATE TABLE IF NOT EXISTS words (
 );
 """
 
+# Indexes for the queries that run most often: today's queue, the decks,
+# the category filter, duplicate lookup and collection membership.
+INDEXES = """
+CREATE INDEX IF NOT EXISTS words_term_key ON words(term_key);
+CREATE INDEX IF NOT EXISTS words_due ON words(learned, due);
+CREATE INDEX IF NOT EXISTS words_favorite ON words(favorite, learned);
+CREATE INDEX IF NOT EXISTS words_category ON words(category);
+CREATE INDEX IF NOT EXISTS word_collections_collection ON word_collections(collection_id);
+CREATE INDEX IF NOT EXISTS activity_day ON activity(day);
+"""
+
 
 def connect() -> sqlite3.Connection:
     DATA.mkdir(exist_ok=True)
     UPLOADS.mkdir(exist_ok=True)
-    conn = sqlite3.connect(DB)
+    conn = sqlite3.connect(DB, timeout=10)
     conn.row_factory = sqlite3.Row
+    # Phone and laptop can arrive at the same time: let a write wait its turn
+    # instead of failing with “database is locked”.
+    conn.execute("PRAGMA busy_timeout = 5000")
     return conn
 
 
 def init() -> None:
+    # WAL: reading does not block writing or the other way round. The mode is
+    # stored in the file, so it is set once, outside a transaction.
+    with closing(connect()) as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
     with closing(connect()) as conn, conn:
         conn.executescript(SCHEMA)
-        # Міграція для баз, створених до появи колонки forms
+        # Migration for databases made before the forms column existed
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(words)")}
         if "forms" not in columns:
             conn.execute("ALTER TABLE words ADD COLUMN forms TEXT DEFAULT ''")
@@ -90,13 +139,214 @@ def init() -> None:
             conn.execute("ALTER TABLE words ADD COLUMN synonyms TEXT DEFAULT '[]'")
         if "learned" not in columns:
             conn.execute("ALTER TABLE words ADD COLUMN learned INTEGER DEFAULT 0")
+        if "favorite" not in columns:
+            conn.execute("ALTER TABLE words ADD COLUMN favorite INTEGER DEFAULT 0")
+        if "term_key" not in columns:
+            conn.execute("ALTER TABLE words ADD COLUMN term_key TEXT DEFAULT ''")
         material_columns = {row["name"] for row in conn.execute("PRAGMA table_info(materials)")}
         if "notes" not in material_columns:
             conn.execute("ALTER TABLE materials ADD COLUMN notes TEXT DEFAULT ''")
-        # Перший запуск: наповнюємо список категорій типовими значеннями
+        # Lookup keys for cards added before term_key existed
+        missing = conn.execute(
+            "SELECT id, term FROM words WHERE term_key IS NULL OR term_key = ''").fetchall()
+        if missing:
+            conn.executemany("UPDATE words SET term_key = ? WHERE id = ?",
+                             [(normalize_term(row["term"]), row["id"]) for row in missing])
+        conn.executescript(INDEXES)
+        # First run: fill the category list with the defaults
         if not conn.execute("SELECT 1 FROM categories LIMIT 1").fetchone():
             conn.executemany("INSERT INTO categories (name, position) VALUES (?,?)",
                              [(name, i) for i, name in enumerate(DEFAULT_CATEGORIES)])
+
+
+# ---------- Trash: every deletion can be undone ----------
+
+TRASH_KEEP_HOURS = 24
+
+
+def _to_trash(kind: str, payload: dict) -> str:
+    """Store everything needed to restore it and return the key for Undo."""
+    token = secrets.token_hex(8)
+    execute("INSERT INTO trash (token, kind, payload) VALUES (?,?,?)",
+            (token, kind, json.dumps(payload, ensure_ascii=False)))
+    execute("DELETE FROM trash WHERE at < datetime('now', 'localtime', ?)",
+            (f"-{TRASH_KEEP_HOURS} hours",))
+    return token
+
+
+def _reinsert(table: str, row: dict) -> None:
+    """Put a row back together with its id. The column names come from the row
+    itself, read from this same table, so nothing user-supplied reaches the SQL."""
+    columns = ", ".join(row)
+    marks = ", ".join("?" for _ in row)
+    execute(f"INSERT OR REPLACE INTO {table} ({columns}) VALUES ({marks})", tuple(row.values()))
+
+
+def restore(token: str) -> str | None:
+    """Restore something deleted. Returns what kind it was, or None."""
+    rows = query("SELECT kind, payload FROM trash WHERE token = ?", (token,))
+    if not rows:
+        return None
+    kind, data = rows[0]["kind"], json.loads(rows[0]["payload"])
+    if kind == "word":
+        _reinsert("words", data["row"])
+        for collection_id in data.get("collections", []):
+            execute("INSERT OR IGNORE INTO word_collections (word_id, collection_id) VALUES (?,?)",
+                    (data["row"]["id"], collection_id))
+    elif kind == "material":
+        _reinsert("materials", data["row"])
+    elif kind == "category":
+        _reinsert("categories", data["row"])
+        for word_id in data.get("words", []):
+            execute("UPDATE words SET category = ? WHERE id = ?", (data["row"]["name"], word_id))
+    elif kind == "plan":
+        for row in data.get("rows", []):
+            _reinsert("agent_tasks", row)
+    elif kind == "collection":
+        _reinsert("collections", data["row"])
+        for word_id in data.get("words", []):
+            execute("INSERT OR IGNORE INTO word_collections (word_id, collection_id) VALUES (?,?)",
+                    (word_id, data["row"]["id"]))
+    else:
+        return None
+    execute("DELETE FROM trash WHERE token = ?", (token,))
+    return kind
+
+
+# ---------- The assistant's plan and memory ----------
+
+def plan_clear() -> None:
+    """Drop the previous plan: one plan at a time, so Continue is unambiguous."""
+    execute("DELETE FROM agent_tasks")
+
+
+def plan_drop() -> str | None:
+    """Drop the plan by hand and return the key that brings it back.
+
+    Clearing it in code is one thing; a person pressing a button is another, so
+    this goes through the trash like every other deletion in the app.
+    """
+    rows = query("SELECT * FROM agent_tasks ORDER BY id")
+    if not rows:
+        return None
+    token = _to_trash("plan", {"rows": rows})
+    execute("DELETE FROM agent_tasks")
+    return token
+
+
+def plan_add(titles: list[str]) -> int:
+    """Write the steps of a new plan and return how many were stored."""
+    clean = [t.strip()[:300] for t in titles if t and t.strip()]
+    for title in clean:
+        execute("INSERT INTO agent_tasks (title) VALUES (?)", (title,))
+    return len(clean)
+
+
+def plan_list() -> list[dict]:
+    return query("SELECT id, title, status, result FROM agent_tasks ORDER BY id")
+
+
+def plan_next() -> dict | None:
+    rows = query("SELECT id, title FROM agent_tasks WHERE status = 'pending' ORDER BY id LIMIT 1")
+    return rows[0] if rows else None
+
+
+def plan_close(task_id: int, status: str, result: str = "") -> bool:
+    if status not in ("done", "failed"):
+        return False
+    if not query("SELECT 1 FROM agent_tasks WHERE id = ?", (task_id,)):
+        return False
+    execute("UPDATE agent_tasks SET status = ?, result = ? WHERE id = ?",
+            (status, result.strip()[:500], task_id))
+    return True
+
+
+def plan_progress() -> dict:
+    """Counts for the interface: what is left, what is done, what failed."""
+    counts = {row["status"]: row["n"] for row in query(
+        "SELECT status, COUNT(*) AS n FROM agent_tasks GROUP BY status")}
+    return {"pending": counts.get("pending", 0), "done": counts.get("done", 0),
+            "failed": counts.get("failed", 0),
+            "total": sum(counts.values())}
+
+
+def notes_list() -> list[dict]:
+    """Standing rules the assistant keeps between sessions."""
+    return query("SELECT id, note FROM agent_notes ORDER BY id")
+
+
+def note_add(note: str) -> int | None:
+    clean = note.strip()[:300]
+    if not clean:
+        return None
+    if query("SELECT 1 FROM agent_notes WHERE note = ? COLLATE NOCASE", (clean,)):
+        return None
+    return execute("INSERT INTO agent_notes (note) VALUES (?)", (clean,))
+
+
+def note_delete(note_id: int) -> bool:
+    if not query("SELECT 1 FROM agent_notes WHERE id = ?", (note_id,)):
+        return False
+    execute("DELETE FROM agent_notes WHERE id = ?", (note_id,))
+    return True
+
+
+# ---------- Daily progress ----------
+
+def log_activity(action: str, word_id: int | None = None) -> None:
+    """Record a decision on a card: today's counts and the streak come from this."""
+    execute("INSERT INTO activity (day, action, word_id) VALUES (?,?,?)",
+            (date.today().isoformat(), action, word_id))
+
+
+def today_progress() -> dict:
+    """How many cards were done today, and how many days in a row you have studied."""
+    today = date.today().isoformat()
+    counts = {row["action"]: row["n"] for row in query(
+        "SELECT action, COUNT(*) AS n FROM activity WHERE day = ? GROUP BY action", (today,))}
+    learned, postponed = counts.get("learned", 0), counts.get("postponed", 0)
+    days = [row["day"] for row in query(
+        "SELECT DISTINCT day FROM activity ORDER BY day DESC LIMIT 400")]
+    streak, expected = 0, date.today()
+    # There may be nothing today yet, so the streak is counted from yesterday
+    if days and days[0] != today:
+        expected = expected - timedelta(days=1)
+    for day in days:
+        if day > expected.isoformat():
+            continue
+        if day != expected.isoformat():
+            break
+        streak += 1
+        expected -= timedelta(days=1)
+    return {"learned": learned, "postponed": postponed,
+            "done": learned + postponed, "streak": streak}
+
+
+def backup() -> Path | None:
+    """A copy of the database for today: one file a day, the last KEEP_BACKUPS.
+    Uses SQLite's own backup, which is safe even in the middle of a write."""
+    if not DB.exists():
+        return None
+    BACKUPS.mkdir(parents=True, exist_ok=True)
+    target = BACKUPS / f"coach-{date.today().isoformat()}.db"
+    if not target.exists():
+        with closing(connect()) as source, closing(sqlite3.connect(target)) as copy:
+            source.backup(copy)
+    for old in sorted(BACKUPS.glob("coach-*.db"))[:-KEEP_BACKUPS]:
+        old.unlink(missing_ok=True)
+    return target
+
+
+def export_all() -> dict:
+    """The whole database for the export file: words, lessons, categories, collections."""
+    return {
+        "app": "english-coach",
+        "exported_at": datetime.now().isoformat(timespec="seconds"),
+        "categories": category_names(),
+        "collections": query("SELECT id, name FROM collections ORDER BY name COLLATE NOCASE"),
+        "words": list_words(),
+        "materials": list_materials(),
+    }
 
 
 def query(sql: str, params: tuple = ()) -> list[dict]:
@@ -109,7 +359,7 @@ def execute(sql: str, params: tuple = ()) -> int:
         return conn.execute(sql, params).lastrowid
 
 
-# ---------- Матеріали ----------
+# ---------- Materials ----------
 
 def add_material(title, source_type, source_text, file_name, lesson: dict) -> int:
     return execute(
@@ -139,7 +389,7 @@ def set_material_notes(material_id: int, notes: str) -> bool:
     return True
 
 
-# ---------- Категорії ----------
+# ---------- Categories ----------
 
 def category_names() -> list[str]:
     return [row["name"] for row in
@@ -167,17 +417,31 @@ def rename_category(category_id: int, name: str) -> bool:
     return True
 
 
-def delete_category(category_id: int) -> bool:
-    """Видаляє категорію; слова з неї переносимо в запасну."""
-    rows = query("SELECT name FROM categories WHERE id = ?", (category_id,))
+def delete_category(category_id: int) -> str | None:
+    """Delete a category; its words move to the fallback one. Returns the undo
+    key — restoring the category brings its words back with it."""
+    rows = query("SELECT * FROM categories WHERE id = ?", (category_id,))
     if not rows or rows[0]["name"].lower() == FALLBACK_CATEGORY.lower():
-        return False
+        return None
     if not query("SELECT 1 FROM categories WHERE name = ? COLLATE NOCASE", (FALLBACK_CATEGORY,)):
         add_category(FALLBACK_CATEGORY)
+    moved = [r["id"] for r in query("SELECT id FROM words WHERE category = ? COLLATE NOCASE",
+                                    (rows[0]["name"],))]
+    token = _to_trash("category", {"row": rows[0], "words": moved})
     execute("UPDATE words SET category = ? WHERE category = ? COLLATE NOCASE",
             (FALLBACK_CATEGORY, rows[0]["name"]))
     execute("DELETE FROM categories WHERE id = ?", (category_id,))
-    return True
+    return token
+
+
+def delete_material(material_id: int) -> str | None:
+    """Delete a lesson; words already added to the vocabulary stay."""
+    rows = query("SELECT * FROM materials WHERE id = ?", (material_id,))
+    if not rows:
+        return None
+    token = _to_trash("material", {"row": rows[0]})
+    execute("DELETE FROM materials WHERE id = ?", (material_id,))
+    return token
 
 
 def set_material_level(material_id: int, level: str) -> None:
@@ -188,13 +452,13 @@ def set_material_level(material_id: int, level: str) -> None:
                 (json.dumps(material["lesson"], ensure_ascii=False), material_id))
 
 
-# ---------- Словник ----------
+# ---------- Vocabulary ----------
 
 _ARTICLES = ("a ", "an ", "the ", "to ")
 
 
 def normalize_term(term: str) -> str:
-    """Ключ для пошуку дублікатів: без регістру, артиклів, дефісів і розділових знаків."""
+    """The duplicate-lookup key: no case, articles, hyphens or punctuation."""
     text = " ".join(str(term).lower().split())
     text = text.replace("\u2019", "'").replace("-", " ").strip(" .,!?;:\"'")
     for article in _ARTICLES:
@@ -205,17 +469,16 @@ def normalize_term(term: str) -> str:
 
 
 def find_word(term: str) -> dict | None:
-    """Шукає картку з таким самим словом, навіть якщо написання трохи інше."""
+    """Find a card for the same word even when the spelling differs a little.
+    Looks it up by term_key, an indexed column, instead of scanning the table."""
     key = normalize_term(term)
     if not key:
         return None
-    rows = query("SELECT * FROM words WHERE term = ? COLLATE NOCASE", (str(term).strip(),))
+    rows = query("SELECT * FROM words WHERE term_key = ?", (key,))
     if rows:
         return _word(rows[0])
-    for row in query("SELECT * FROM words"):
-        if normalize_term(row["term"]) == key:
-            return _word(row)
-    return None
+    rows = query("SELECT * FROM words WHERE term = ? COLLATE NOCASE", (str(term).strip(),))
+    return _word(rows[0]) if rows else None
 
 
 def _word(row: dict) -> dict:
@@ -226,7 +489,7 @@ def _word(row: dict) -> dict:
 
 
 def _with_collections(rows: list[dict]) -> list[dict]:
-    """Додає до кожного слова список id колекцій, у яких воно є."""
+    """Add to every word the ids of the collections it belongs to."""
     members: dict[int, list[int]] = {}
     for row in query("SELECT word_id, collection_id FROM word_collections"):
         members.setdefault(row["word_id"], []).append(row["collection_id"])
@@ -239,12 +502,20 @@ def list_words() -> list[dict]:
     return _with_collections([_word(r) for r in query("SELECT * FROM words ORDER BY id DESC")])
 
 
-def delete_word(word_id: int) -> None:
+def delete_word(word_id: int) -> str | None:
+    """Delete a card and return the key that brings it back."""
+    rows = query("SELECT * FROM words WHERE id = ?", (word_id,))
+    if not rows:
+        return None
+    collections = [r["collection_id"] for r in
+                   query("SELECT collection_id FROM word_collections WHERE word_id = ?", (word_id,))]
+    token = _to_trash("word", {"row": rows[0], "collections": collections})
     execute("DELETE FROM word_collections WHERE word_id = ?", (word_id,))
     execute("DELETE FROM words WHERE id = ?", (word_id,))
+    return token
 
 
-# ---------- Колекції ----------
+# ---------- Collections ----------
 
 def list_collections() -> list[dict]:
     return query(
@@ -264,16 +535,20 @@ def rename_collection(collection_id: int, name: str) -> bool:
     return True
 
 
-def delete_collection(collection_id: int) -> bool:
-    if not query("SELECT 1 FROM collections WHERE id = ?", (collection_id,)):
-        return False
+def delete_collection(collection_id: int) -> str | None:
+    rows = query("SELECT * FROM collections WHERE id = ?", (collection_id,))
+    if not rows:
+        return None
+    members = [r["word_id"] for r in
+               query("SELECT word_id FROM word_collections WHERE collection_id = ?", (collection_id,))]
+    token = _to_trash("collection", {"row": rows[0], "words": members})
     execute("DELETE FROM word_collections WHERE collection_id = ?", (collection_id,))
     execute("DELETE FROM collections WHERE id = ?", (collection_id,))
-    return True
+    return token
 
 
 def set_word_collection(word_id: int, collection_id: int, on: bool) -> bool:
-    """Додає слово в колекцію або прибирає з неї."""
+    """Put a word into a collection or take it out."""
     if not query("SELECT 1 FROM words WHERE id = ?", (word_id,)):
         return False
     if not query("SELECT 1 FROM collections WHERE id = ?", (collection_id,)):
@@ -288,15 +563,17 @@ def set_word_collection(word_id: int, collection_id: int, on: bool) -> bool:
 
 
 def add_word(item: dict, material_id: int | None = None) -> int | None:
-    """Додає картку; повертає None, якщо таке слово вже є."""
+    """Add a card; returns None if the word is already there."""
     term = (item.get("term") or "").strip()
     if not term or find_word(term):
         return None
     return execute(
-        "INSERT INTO words (term, transcription, part_of_speech, forms, translation, definition,"
-        " level, category, examples, family, synonyms, material_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO words (term, term_key, transcription, part_of_speech, forms, translation,"
+        " definition, level, category, examples, family, synonyms, material_id)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             term,
+            normalize_term(term),
             item.get("transcription", ""),
             item.get("part_of_speech", ""),
             item.get("forms", ""),
@@ -313,7 +590,7 @@ def add_word(item: dict, material_id: int | None = None) -> int | None:
 
 
 def add_example(word_id: int, en: str, uk: str) -> list | None:
-    """Додає власний приклад до картки; повертає оновлений список."""
+    """Add your own example to a card; returns the updated list."""
     rows = query("SELECT examples FROM words WHERE id = ?", (word_id,))
     if not rows:
         return None
@@ -338,20 +615,26 @@ def delete_example(word_id: int, index: int) -> list | None:
 
 
 def add_light_word(entry: dict, level: str, category: str) -> int | None:
-    """Коротка картка зі споріднених слів: термін, частина мови, переклад.
-    Решту (транскрипцію, приклади) можна доповнити пізніше одним запитом."""
+    """A short card for a related word: the term, its part of speech, a translation.
+    The rest — transcription, examples — can be filled in later in one request."""
     term = (entry.get("term") or "").strip()
     if not term or find_word(term):
         return None
     return execute(
-        "INSERT INTO words (term, transcription, part_of_speech, forms, translation, definition,"
-        " level, category, examples, family, synonyms) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        (term, "", entry.get("part_of_speech", ""), "", entry.get("translation_uk", ""), "",
-         level, category, "[]", "[]", "[]"))
+        "INSERT INTO words (term, term_key, transcription, part_of_speech, forms, translation,"
+        " definition, level, category, examples, family, synonyms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (term, normalize_term(term), "", entry.get("part_of_speech", ""), "",
+         entry.get("translation_uk", ""), "", level, category, "[]", "[]", "[]"))
+
+
+def rename_word(word_id: int, term: str) -> None:
+    """Rename a card: the lookup key is updated along with the term."""
+    execute("UPDATE words SET term = ?, term_key = ? WHERE id = ?",
+            (term, normalize_term(term), word_id))
 
 
 def complete_word(word_id: int, item: dict) -> bool:
-    """Доповнює картку свіжими даними, зберігаючи власні приклади й переклад."""
+    """Fill a card out with fresh data, keeping your own examples and translation."""
     rows = query("SELECT * FROM words WHERE id = ?", (word_id,))
     if not rows:
         return False
@@ -371,7 +654,7 @@ def complete_word(word_id: int, item: dict) -> bool:
 
 
 def set_related(word_id: int, family: list, synonyms: list) -> bool:
-    """Оновлює лише споріднені слова й синоніми, решту картки не чіпає."""
+    """Update only the related words and synonyms; the rest of the card is untouched."""
     if not query("SELECT 1 FROM words WHERE id = ?", (word_id,)):
         return False
     execute("UPDATE words SET family = ?, synonyms = ? WHERE id = ?",
@@ -380,7 +663,7 @@ def set_related(word_id: int, family: list, synonyms: list) -> bool:
 
 
 def due_words(collection_id: int | None = None) -> list[dict]:
-    """Слова на сьогодні. Вивчені не повертаємо — вони чекають у словнику."""
+    """Words due today. Learned ones are left out — they wait in the vocabulary."""
     today = date.today().isoformat()
     if collection_id:
         rows = query(
@@ -392,41 +675,90 @@ def due_words(collection_id: int | None = None) -> list[dict]:
     return _with_collections([_word(r) for r in rows])
 
 
+def due_count() -> int:
+    """How many cards are due today, without building the deck to count them."""
+    return query("SELECT COUNT(*) AS n FROM words WHERE learned = 0 AND due <= ?",
+                 (date.today().isoformat(),))[0]["n"]
+
+
+def study_words() -> list[dict]:
+    """Every card still in study, whatever its due date — for when you want to
+    go through all of them, not only what is scheduled for today."""
+    rows = query("SELECT * FROM words WHERE learned = 0 ORDER BY term COLLATE NOCASE")
+    return _with_collections([_word(r) for r in rows])
+
+
+def get_word(word_id: int) -> dict | None:
+    rows = query("SELECT * FROM words WHERE id = ?", (word_id,))
+    return _with_collections([_word(rows[0])])[0] if rows else None
+
+
+def favorite_words() -> list[dict]:
+    """Favourite cards. The due date is ignored: this is a deck you open when
+    you feel like it, not a queue for today."""
+    rows = query("SELECT * FROM words WHERE favorite = 1 AND learned = 0"
+                 " ORDER BY term COLLATE NOCASE")
+    return _with_collections([_word(r) for r in rows])
+
+
+def learned_words() -> list[dict]:
+    """Learned words — to look through and bring back into reviews if needed."""
+    rows = query("SELECT * FROM words WHERE learned = 1 ORDER BY term COLLATE NOCASE")
+    return _with_collections([_word(r) for r in rows])
+
+
+def set_favorite(word_id: int, favorite: bool) -> bool:
+    if not query("SELECT 1 FROM words WHERE id = ?", (word_id,)):
+        return False
+    execute("UPDATE words SET favorite = ? WHERE id = ?", (1 if favorite else 0, word_id))
+    return True
+
+
 def set_learned(word_id: int, learned: bool) -> bool:
-    """Позначає слово вивченим або повертає його до списку на вивчення."""
+    """Mark a word as learned, or put it back into study."""
     if not query("SELECT 1 FROM words WHERE id = ?", (word_id,)):
         return False
     if learned:
         execute("UPDATE words SET learned = 1 WHERE id = ?", (word_id,))
     else:
-        # Повертаємо з нуля: слово знову з'явиться в повтореннях сьогодні
+        # Start over: the word shows up in today's reviews again
         execute("UPDATE words SET learned = 0, reps = 0, interval_days = 0, ease = 2.5, due = ?"
                 " WHERE id = ?", (date.today().isoformat(), word_id))
     return True
 
 
-def grade_word(word_id: int, grade: int) -> None:
-    """Спрощений SM-2. grade: 0 не знаю, 1 важко, 2 знаю, 3 легко."""
-    rows = query("SELECT reps, interval_days, ease FROM words WHERE id = ?", (word_id,))
+# The pauses between reviews. Nothing is postponed on its own: a card moves
+# along this ladder only when the person presses Later.
+POSTPONE_LADDER = (1, 3, 7, 14, 30, 60)
+
+
+def postpone_word(word_id: int) -> dict | None:
+    """Put a card off for a few days. Each further postponement is a longer
+    pause, so a word you know well gradually stops coming up."""
+    rows = query("SELECT reps FROM words WHERE id = ?", (word_id,))
     if not rows:
-        return
-    reps, interval, ease = rows[0]["reps"], rows[0]["interval_days"], rows[0]["ease"]
-    if grade == 0:
-        reps, interval, ease = 0, 0, max(1.3, ease - 0.2)
-    else:
-        if reps == 0:
-            interval = 1
-        elif reps == 1:
-            interval = 3
-        else:
-            interval = interval * ease
-        if grade == 1:
-            interval, ease = max(1, interval * 0.6), max(1.3, ease - 0.15)
-        elif grade == 3:
-            interval, ease = interval * 1.3, ease + 0.15
-        reps += 1
-    due = (date.today() + timedelta(days=round(interval))).isoformat()
-    execute(
-        "UPDATE words SET reps = ?, interval_days = ?, ease = ?, due = ? WHERE id = ?",
-        (reps, interval, ease, due, word_id),
-    )
+        return None
+    step = min(int(rows[0]["reps"] or 0), len(POSTPONE_LADDER) - 1)
+    days = POSTPONE_LADDER[step]
+    due = (date.today() + timedelta(days=days)).isoformat()
+    execute("UPDATE words SET reps = reps + 1, interval_days = ?, due = ? WHERE id = ?",
+            (days, due, word_id))
+    return {"days": days, "due": due}
+
+
+def resume_word(word_id: int) -> bool:
+    """Bring a postponed card back into today's queue and reset the ladder."""
+    if not query("SELECT 1 FROM words WHERE id = ?", (word_id,)):
+        return False
+    execute("UPDATE words SET reps = 0, interval_days = 0, due = ? WHERE id = ?",
+            (date.today().isoformat(), word_id))
+    return True
+
+
+def resume_all() -> int:
+    """Bring every postponed card back — for when you want to start over."""
+    today = date.today().isoformat()
+    rows = query("SELECT COUNT(*) AS n FROM words WHERE learned = 0 AND due > ?", (today,))
+    execute("UPDATE words SET reps = 0, interval_days = 0, due = ? WHERE learned = 0 AND due > ?",
+            (today, today))
+    return rows[0]["n"]

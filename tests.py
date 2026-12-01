@@ -1,0 +1,649 @@
+"""Checks the database and the API with no model requests. Run: python tests.py
+
+It works on its own temporary database and never touches yours. Nothing to
+install — the standard library is enough.
+"""
+
+import gzip
+import http.client
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+SANDBOX = Path(tempfile.mkdtemp(prefix="coach-tests-"))
+
+# Swap the data folder before the database is touched, so the tests never see
+# the real words and cannot damage them.
+sys.path.insert(0, str(ROOT))
+from coach import db  # noqa: E402
+
+db.DATA = SANDBOX
+db.DB = SANDBOX / "coach.db"
+db.UPLOADS = SANDBOX / "uploads"
+db.BACKUPS = SANDBOX / "backups"
+
+passed, failed = 0, 0
+
+
+def check(name: str, condition, detail: str = "") -> None:
+    global passed, failed
+    if condition:
+        passed += 1
+        print(f"  ok   {name}")
+    else:
+        failed += 1
+        print(f"  FAIL {name}" + (f" — {detail}" if detail else ""))
+
+
+def card(term: str, **extra) -> dict:
+    item = {"term": term, "transcription": "/x/", "part_of_speech": "verb", "forms": "",
+            "translation_uk": "translation", "definition_en": "definition", "level": "B1",
+            "category": "Other", "examples": [{"en": f"I {term} it.", "uk": "I do it.",
+                                               "tense": "Present Simple", "form": term}],
+            "family": [], "synonyms": []}
+    item.update(extra)
+    return item
+
+
+# ---------- Database ----------
+
+def test_db():
+    print("\nDatabase")
+    db.init()
+    check("init creates the database", db.DB.exists())
+
+    columns = {row["name"] for row in db.query("PRAGMA table_info(words)")}
+    check("the term_key column exists", "term_key" in columns)
+    indexes = {row["name"] for row in db.query("SELECT name FROM sqlite_master WHERE type='index'")}
+    check("the indexes exist", {"words_term_key", "words_due", "words_favorite"} <= indexes,
+          f"only {sorted(indexes)} are there")
+    mode = db.query("PRAGMA journal_mode")[0]["journal_mode"]
+    check("the journal is in WAL mode", mode.lower() == "wal", mode)
+
+    word_id = db.add_word(card("deploy"))
+    check("a word is added", bool(word_id))
+    check("term_key is filled in",
+          db.query("SELECT term_key FROM words WHERE id = ?", (word_id,))[0]["term_key"] == "deploy")
+
+    check("a duplicate is not added", db.add_word(card("deploy")) is None)
+    check("a duplicate with an article is not added", db.add_word(card("to deploy")) is None)
+    check("find_word finds a different spelling", (db.find_word("To Deploy") or {}).get("id") == word_id)
+
+    db.rename_word(word_id, "roll out")
+    check("renaming updates the key",
+          db.query("SELECT term_key FROM words WHERE id = ?", (word_id,))[0]["term_key"] == "roll out")
+    check("after renaming it is found under the new name", (db.find_word("roll out") or {}).get("id") == word_id)
+    db.rename_word(word_id, "deploy")
+
+
+def test_review():
+    print("\nReviews")
+    first = db.find_word("deploy")["id"]
+    second = db.add_word(card("refactor"))
+    check("two words are due", db.due_count() == 2, str(db.due_count()))
+
+    result = db.postpone_word(first)
+    check("the first postponement is one day", result and result["days"] == 1, str(result))
+    check("a postponed card left the queue", db.due_count() == 1, str(db.due_count()))
+    check("but it stays in study", len(db.study_words()) == 2)
+
+    check("the second postponement is longer", db.postpone_word(first)["days"] == 3)
+    check("the third postponement is longer still", db.postpone_word(first)["days"] == 7)
+
+    db.resume_word(first)
+    check("resume puts the card back in the queue", db.due_count() == 2)
+    check("resume resets the ladder", db.postpone_word(first)["days"] == 1)
+
+    check("resume_all brings back everything postponed", db.resume_all() == 1)
+    check("after resume_all the queue is full", db.due_count() == 2)
+
+    db.set_learned(second, True)
+    check("a learned word leaves the queue", db.due_count() == 1)
+    check("a learned word shows in its own deck", [w["id"] for w in db.learned_words()] == [second])
+    db.set_learned(second, False)
+    check("a learned word comes back", db.due_count() == 2)
+
+    db.set_favorite(second, True)
+    check("a favourite lands in its deck", [w["id"] for w in db.favorite_words()] == [second])
+    # Favourites ignore the due date: a postponed word must stay in the deck
+    db.postpone_word(second)
+    check("a postponed favourite stays in favourites", len(db.favorite_words()) == 1)
+    db.resume_word(second)
+    db.set_favorite(second, False)
+
+
+def test_progress():
+    print("\nToday's progress")
+    db.execute("DELETE FROM activity")
+    check("it starts at zero", db.today_progress()["done"] == 0)
+
+    word_id = db.find_word("deploy")["id"]
+    db.log_activity("postponed", word_id)
+    db.log_activity("learned", word_id)
+    progress = db.today_progress()
+    check("it counts the postponed ones", progress["postponed"] == 1, str(progress))
+    check("it counts the learned ones", progress["learned"] == 1, str(progress))
+    check("the total is the sum", progress["done"] == 2, str(progress))
+    check("a streak of one day", progress["streak"] == 1, str(progress))
+
+    # Three days in a row ending today
+    from datetime import date as _date, timedelta as _td
+    for back in (1, 2):
+        db.execute("INSERT INTO activity (day, action) VALUES (?,?)",
+                   ((_date.today() - _td(days=back)).isoformat(), "learned"))
+    check("the streak counts earlier days", db.today_progress()["streak"] == 3,
+          str(db.today_progress()))
+
+    # A missed day breaks the streak
+    db.execute("INSERT INTO activity (day, action) VALUES (?,?)",
+               ((_date.today() - _td(days=5)).isoformat(), "learned"))
+    check("a missed day breaks the streak", db.today_progress()["streak"] == 3,
+          str(db.today_progress()))
+
+    # With nothing done today, the streak is counted from yesterday
+    db.execute("DELETE FROM activity WHERE day = ?", (_date.today().isoformat(),))
+    check("the streak holds until the end of the next day", db.today_progress()["streak"] == 2,
+          str(db.today_progress()))
+    db.execute("DELETE FROM activity")
+
+
+def test_collections():
+    print("\nCollections")
+    word_id = db.find_word("deploy")["id"]
+    collection_id = db.add_collection("Interview prep")
+    check("a collection is created", bool(collection_id))
+    check("a word is added to a collection", db.set_word_collection(word_id, collection_id, True))
+    check("the collection shows on the card", collection_id in db.get_word(word_id)["collections"])
+    check("the collection counter is right",
+          [c["words"] for c in db.list_collections() if c["id"] == collection_id] == [1])
+    check("the collection's deck is not empty", len(db.due_words(collection_id)) == 1)
+
+    db.delete_collection(collection_id)
+    check("the word stays after its collection is deleted", bool(db.get_word(word_id)))
+    check("the link was removed", db.get_word(word_id)["collections"] == [])
+
+
+def test_undo():
+    print("\nUndoing a deletion")
+    word_id = db.add_word(card("rollback", translation_uk="rollback"))
+    collection_id = db.add_collection("Undo test")
+    db.set_word_collection(word_id, collection_id, True)
+    db.execute("UPDATE words SET note = ?, favorite = 1 WHERE id = ?", ("my note", word_id))
+
+    token = db.delete_word(word_id)
+    check("deleting returns a key", bool(token), str(token))
+    check("the word is really gone", db.get_word(word_id) is None)
+
+    check("the restore worked", db.restore(token) == "word")
+    back = db.get_word(word_id)
+    check("the word is back with the same id", back and back["term"] == "rollback")
+    check("the note survived", back["note"] == "my note")
+    check("the star survived", back["favorite"] == 1)
+    check("the collection came back", collection_id in back["collections"])
+    check("the key works once", db.restore(token) is None)
+
+    # A collection: the words stay, the links come back
+    token = db.delete_collection(collection_id)
+    check("deleting a collection returns a key", bool(token))
+    check("the word remained after the collection was deleted", bool(db.get_word(word_id)))
+    check("the collection was restored", db.restore(token) == "collection")
+    check("the word is in the collection again", collection_id in db.get_word(word_id)["collections"])
+    db.delete_collection(collection_id)
+
+    # A category: the words move to the fallback one and come back
+    category_id = db.add_category("Undo cat")
+    db.execute("UPDATE words SET category = ? WHERE id = ?", ("Undo cat", word_id))
+    token = db.delete_category(category_id)
+    check("deleting a category returns a key", bool(token))
+    check("the word moved to the fallback category",
+          db.get_word(word_id)["category"].lower() == db.FALLBACK_CATEGORY.lower(),
+          db.get_word(word_id)["category"])
+    check("the category was restored", db.restore(token) == "category")
+    check("the word returned to its own category", db.get_word(word_id)["category"] == "Undo cat")
+
+    # A lesson
+    material_id = db.add_material("Undo lesson", "text", "x", "", {"level": "B1", "words": []})
+    token = db.delete_material(material_id)
+    check("deleting a lesson returns a key", bool(token))
+    check("the lesson is gone", db.get_material(material_id) is None)
+    check("the lesson was restored", db.restore(token) == "material")
+    check("the lesson is back", (db.get_material(material_id) or {}).get("title") == "Undo lesson")
+
+    check("an unknown key breaks nothing", db.restore("no such key") is None)
+    db.delete_word(word_id)
+    db.delete_material(material_id)
+    db.execute("DELETE FROM trash")
+
+
+def test_tools():
+    print("\nAssistant tools")
+    from coach import tools as toolkit
+    toolkit.db = db
+    workspace = toolkit.Workspace()
+    by_name = {t.__name__: t for t in toolkit.build_tools(workspace)}
+    check("every tool is there",
+          {"find_word", "search_words", "list_collections", "add_card",
+           "create_collection", "add_to_collection", "set_level", "delete_card"} <= set(by_name),
+          str(sorted(by_name)))
+    check("each one has a description for the model",
+          all((t.__doc__ or "").strip() for t in by_name.values()))
+
+    # Reading is always allowed
+    check("find_word finds what is there", by_name["find_word"]("deploy")["found"] is True)
+    check("find_word invents nothing that is missing", by_name["find_word"]("zzz nothing")["found"] is False)
+    check("search_words searches the translations", by_name["search_words"]("translation")["count"] >= 1)
+    check("vocabulary_stats counts", by_name["vocabulary_stats"]()["words"] == len(db.list_words()))
+
+    # Writing is locked until it is confirmed
+    before = len(db.list_words())
+    locked = by_name["add_card"]("brand new phrase")
+    check("add_card writes nothing before confirmation", locked["ok"] is False and locked["reason"] == "not confirmed",
+          str(locked))
+    check("and it tells the model what to do next", "Confirm" in locked.get("what_to_do", ""))
+    check("create_collection is locked too",
+          by_name["create_collection"]("Blocked")["ok"] is False)
+    check("delete_card is locked too", by_name["delete_card"]("deploy")["ok"] is False)
+    check("the database did not change", len(db.list_words()) == before)
+
+    # After confirmation
+    workspace.writes_allowed = True
+    created = by_name["create_collection"]("Tool test")
+    check("a collection is created after confirmation", created["ok"] is True, str(created))
+    check("a duplicate collection is refused",
+          by_name["create_collection"]("tool test")["ok"] is False)
+
+    # A duplicate is not added, however much the model insists
+    duplicate = by_name["add_card"]("deploy")
+    check("add_card refuses a duplicate",
+          duplicate["ok"] is False and duplicate["reason"] == "already in the vocabulary",
+          str(duplicate))
+    check("and it names the existing card", duplicate.get("existing_term") == "deploy")
+    check("nothing was added", len(db.list_words()) == before)
+
+    # Moving and the level work on cards that exist
+    moved = by_name["add_to_collection"]("deploy", "Tool test")
+    check("a word is put into a collection", moved["ok"] is True, str(moved))
+    check("the collection shows on the card",
+          any(c["name"] == "Tool test" and c["words"] == 1 for c in db.list_collections()))
+    check("add_to_collection refuses an unknown word",
+          by_name["add_to_collection"]("zzz nothing", "Tool test")["ok"] is False)
+    check("set_level changes the level", by_name["set_level"]("deploy", "c1")["ok"] is True)
+    check("the level really changed", db.find_word("deploy")["level"] == "C1")
+    check("set_level rejects a made-up level",
+          by_name["set_level"]("deploy", "Z9")["ok"] is False)
+
+    # Deleting leaves an undo key
+    temp_id = db.add_word(card("throwaway"))
+    removed = by_name["delete_card"]("throwaway")
+    check("delete_card removes the card", removed["ok"] is True and db.find_word("throwaway") is None)
+    check("and it leaves a key for Undo", removed["undo"] is True and workspace.undo_tokens)
+    db.restore(workspace.undo_tokens[-1])
+    check("Undo brings the card back", db.find_word("throwaway") is not None)
+    db.delete_word(db.find_word("throwaway")["id"])
+
+    # The action log is what the interface will show
+    kinds = {a["kind"] for a in workspace.actions}
+    check("the log recorded the actions", {"collection", "moved", "level", "deleted"} <= kinds, str(kinds))
+    check("refused actions stay out of the log",
+          not any("brand new phrase" in a["detail"] for a in workspace.actions))
+
+    for collection in db.list_collections():
+        if collection["name"] == "Tool test":
+            db.delete_collection(collection["id"])
+    db.execute("DELETE FROM trash")
+
+
+def test_agent_plan_and_memory():
+    print("\nAssistant plan and memory")
+    from coach import tools as toolkit
+    toolkit.db = db
+    db.plan_clear()
+    db.execute("DELETE FROM agent_notes")
+    workspace = toolkit.Workspace()
+    by_name = {t.__name__: t for t in toolkit.build_tools(workspace)}
+
+    # A plan is a write: locked until confirmation
+    check("plan_tasks is locked before confirmation",
+          by_name["plan_tasks"](["a", "b"])["ok"] is False)
+    check("the database holds no plan", db.plan_progress()["total"] == 0)
+    workspace.writes_allowed = True
+
+    made = by_name["plan_tasks"](["check airport", "add boarding pass", "report back"])
+    check("a plan is written", made["ok"] is True and made["steps"] == 3, str(made))
+    check("empty steps are dropped", by_name["plan_tasks"]([" ", ""])["ok"] is False)
+    check("the plan survived the empty attempt", db.plan_progress()["total"] == 3)
+
+    first = by_name["next_task"]()
+    check("next_task gives the first step",
+          first["plan_finished"] is False and first["title"] == "check airport", str(first))
+    check("finish_task closes it", by_name["finish_task"](first["id"], "already there")["ok"] is True)
+    second = by_name["next_task"]()
+    check("next_task moves on", second["title"] == "add boarding pass", str(second))
+    check("progress is counted", second["done"] == 1 and second["pending"] == 2, str(second))
+
+    check("fail_task records why",
+          by_name["fail_task"](second["id"], "the model returned nothing")["ok"] is True)
+    check("a failed step is not offered again",
+          by_name["next_task"]()["title"] == "report back")
+    check("failures are counted apart", db.plan_progress()["failed"] == 1)
+    check("finish_task refuses an unknown step",
+          by_name["finish_task"](99999, "x")["ok"] is False)
+
+    # The plan outlives the session: that is what Continue rests on
+    from coach.assistant import Assistant
+    session = Assistant()
+    session.confirm()
+    check("the open plan reaches the prompt", "A plan is already under way" in session._prompt())
+    check("the prompt names the remaining step", "report back" in session._prompt())
+    session.reset()
+    check("New session keeps the plan", db.plan_progress()["pending"] == 1)
+
+    # Memory
+    check("remember keeps a rule",
+          by_name["remember"]("phrasal verbs always go to the Phrasal verbs collection")["ok"] is True)
+    check("the same rule is not kept twice",
+          by_name["remember"]("Phrasal verbs always go to the PHRASAL VERBS collection")["ok"] is False)
+    notes = by_name["list_notes"]()["notes"]
+    check("the rule is listed", len(notes) == 1, str(notes))
+    check("rules reach the prompt", "Standing rules" in Assistant()._prompt())
+    check("forget_note drops it", by_name["forget_note"](notes[0]["id"])["ok"] is True)
+    check("nothing is left", by_name["list_notes"]()["notes"] == [])
+    check("forget_note refuses an unknown id", by_name["forget_note"](99999)["ok"] is False)
+
+    # Dropping a plan by hand is a deletion like any other: it has to be undoable
+    db.plan_clear()
+    db.plan_add(["one", "two"])
+    db.plan_close(db.plan_next()["id"], "done", "first one")
+    token = db.plan_drop()
+    check("dropping the plan gives an undo key", bool(token))
+    check("the plan is gone", db.plan_progress()["total"] == 0)
+    check("undo restores it", db.restore(token) == "plan")
+    restored = db.plan_progress()
+    check("both steps are back", restored["total"] == 2, str(restored))
+    check("the finished step stayed finished", restored["done"] == 1, str(restored))
+    check("the result of the step survived",
+          db.plan_list()[0]["result"] == "first one", str(db.plan_list()[0]))
+    check("the key works only once", db.restore(token) is None)
+    db.plan_clear()
+    check("dropping nothing gives no key", db.plan_drop() is None)
+
+
+def test_agent_verify():
+    print("\nAssistant self-check")
+    from coach import tools as toolkit
+    toolkit.db = db
+    workspace = toolkit.Workspace()
+    workspace.writes_allowed = True
+    by_name = {t.__name__: t for t in toolkit.build_tools(workspace)}
+
+    by_name["create_collection"]("Verify test")
+    check("a real change passes the check", workspace.verify() == [], str(workspace.verify()))
+
+    # A claim with nothing behind it has to show up
+    workspace.note("card", "never added this word")
+    problems = workspace.verify()
+    check("an invented card is caught", len(problems) == 1, str(problems))
+    check("the check names it", problems[0]["what"] == "never added this word", str(problems[0]))
+
+    workspace.reset_actions()
+    workspace.note("collection", "no such collection")
+    check("an invented collection is caught", len(workspace.verify()) == 1)
+    workspace.reset_actions()
+    workspace.note("remembered", "a rule that was never kept")
+    check("an unkept rule is caught", len(workspace.verify()) == 1)
+
+    for collection in db.list_collections():
+        if collection["name"] == "Verify test":
+            db.delete_collection(collection["id"])
+    db.execute("DELETE FROM trash")
+
+
+def test_assistant_session():
+    print("\nAssistant session")
+    from coach.assistant import Assistant
+    session = Assistant()
+    check("a new session starts with writing locked",
+          session.workspace.writes_allowed is False)
+    session.confirm()
+    check("confirm unlocks writing", session.workspace.writes_allowed is True)
+    session.history = [{"role": "assistant", "text": "x"}, {"role": "user", "text": "y"}]
+    check("the window starts with a user message", session._window()[0]["role"] == "user")
+    session.reset()
+    check("reset locks writing again", session.workspace.writes_allowed is False)
+    check("reset clears the history", session.history == [])
+
+
+def test_backup_export():
+    print("\nBackup and export")
+    copy = db.backup()
+    check("the backup was made", copy and copy.exists(), str(copy))
+    check("the backup opens as a database",
+          bool(__import__("sqlite3").connect(copy).execute("SELECT COUNT(*) FROM words").fetchone()))
+
+    # Over the backup limit, the oldest have to go
+    for day in range(1, db.KEEP_BACKUPS + 4):
+        (db.BACKUPS / f"coach-2020-01-{day:02d}.db").write_bytes(b"")
+    db.backup()
+    check("old backups are cleared away",
+          len(list(db.BACKUPS.glob("coach-*.db"))) == db.KEEP_BACKUPS,
+          str(len(list(db.BACKUPS.glob("coach-*.db")))))
+
+    data = db.export_all()
+    check("the export holds the words", any(w["term"] == "deploy" for w in data["words"]))
+    check("the export holds the categories", "Other" in data["categories"])
+    check("the export is valid JSON", isinstance(json.loads(json.dumps(data, ensure_ascii=False)), dict))
+
+
+def test_quiz():
+    print("\nQuizzes from the vocabulary")
+    from coach.quiz import build_quiz
+    for term in ("ship", "merge", "revert", "squash"):
+        db.add_word(card(term, translation_uk=f"translation of {term}"))
+    questions = build_quiz(db.list_words(), "choice", count=3)
+    check("a quiz is built", len(questions) == 3, str(len(questions)))
+    check("every question holds its right answer",
+          all(q["answer"] in q["options"] for q in questions))
+    check("the options do not repeat",
+          all(len(set(q["options"])) == len(q["options"]) for q in questions))
+
+
+# ---------- API ----------
+
+def test_api():
+    print("\nHTTP API")
+    os.environ["COACH_OPEN"] = "0"
+    from http.server import ThreadingHTTPServer
+    import web
+
+    web.db = db
+    server = ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def get(path, decode=True, gzip_ok=False):
+        # A browser always sends Accept-Encoding; urllib does not, so set it by hand
+        request = urllib.request.Request(f"http://127.0.0.1:{port}{path}")
+        if gzip_ok:
+            request.add_header("Accept-Encoding", "gzip")
+        with urllib.request.urlopen(request) as response:
+            body = response.read()
+            if response.headers.get("Content-Encoding") == "gzip":
+                body = gzip.decompress(body)
+            return (json.loads(body) if decode else body), response
+
+    def post(path, payload):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}", method="POST",
+            data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request) as response:
+                return json.loads(response.read()), response.status
+        except urllib.error.HTTPError as error:
+            return json.loads(error.read()), error.code
+
+    stats, _ = get("/api/stats")
+    check("stats returns the counters", {"words", "due", "postponed", "study", "learned"} <= set(stats))
+    check("stats agrees with the database", stats["words"] == len(db.list_words()))
+    check("stats returns today's progress",
+          {"done", "learned", "postponed", "streak"} <= set(stats.get("today", {})),
+          str(stats.get("today")))
+
+    page, response = get("/", decode=False)
+    check("the page is served", b"<title>English Coach" in page)
+    check("the build stamp is filled in", b'data-build="dev"' not in page)
+    check("the worker caches the page, not the browser",
+          response.headers.get("Cache-Control") == "no-cache")
+
+    _, response = get("/app.js", decode=False)
+    check("app.js is served", response.status == 200)
+    _, response = get("/app.css", decode=False)
+    check("app.css is served", response.status == 200)
+
+    words, response = get("/api/words", gzip_ok=True)
+    check("gzip is on for large answers",
+          response.headers.get("Content-Encoding") == "gzip",
+          str(response.headers.get("Content-Encoding")))
+    check("a compressed answer can be read", bool(words["words"]))
+    check("Vary is declared", response.headers.get("Vary") == "Accept-Encoding")
+    plain, response = get("/api/words")
+    check("without Accept-Encoding the answer is uncompressed",
+          response.headers.get("Content-Encoding") is None and plain["words"] == words["words"])
+
+    export, response = get("/api/export")
+    check("the export arrives as a file",
+          "attachment" in (response.headers.get("Content-Disposition") or ""))
+    check("the file holds words", bool(export["words"]))
+
+    word_id = db.find_word("deploy")["id"]
+    db.execute("DELETE FROM activity")
+    body, status = post(f"/api/review/{word_id}", {"postpone": True})
+    check("the API postpones a card", status == 200 and body.get("days") == 1, f"{status} {body}")
+    after, _ = get("/api/stats")
+    check("postponing counts towards today's progress", after["today"]["done"] == 1,
+          str(after["today"]))
+    body, status = post(f"/api/review/{word_id}", {"resume": True})
+    check("the API brings a card back", status == 200 and body.get("resumed") is True, f"{status} {body}")
+    body, status = post(f"/api/review/{word_id}", {})
+    check("an empty action gives 400", status == 400, str(status))
+    body, status = post("/api/review/999999", {"postpone": True})
+    check("an unknown card gives 404", status == 404, str(status))
+
+    body, status = post(f"/api/words/{word_id}", {"term": "refactor"})
+    check("renaming onto an existing word gives 409", status == 409, f"{status} {body}")
+    body, status = post(f"/api/words/{word_id}", {"level": "C1", "note": "my note"})
+    check("editing a card returns the card itself", body.get("word", {}).get("level") == "C1")
+    check("the note was saved", body["word"]["note"] == "my note")
+
+    body, status = post("/api/collections", {"name": "Health & Sickness"})
+    check("a collection with & is created", status == 200, f"{status} {body}")
+    body, status = post("/api/collections", {"name": "health & sickness"})
+    check("a duplicate collection gives 409", status == 409, str(status))
+
+    # A search with a space and & in the address used to break the hand-written parser
+    quiz, response = get("/api/quiz?kind=choice&count=3")
+    check("the query string is parsed", "questions" in quiz, str(quiz)[:80])
+
+    # Deleting through the API returns the key that brings it all back
+    temp_id = db.add_word(card("hotfix", translation_uk="hotfix"))
+    request = urllib.request.Request(f"http://127.0.0.1:{port}/api/words/{temp_id}", method="DELETE")
+    with urllib.request.urlopen(request) as response:
+        deleted = json.loads(response.read())
+    check("DELETE returns an undo key", bool(deleted.get("undo")), str(deleted))
+    check("the word is gone", db.get_word(temp_id) is None)
+    body, status = post("/api/undo", {"token": deleted["undo"]})
+    check("undo through the API brings the word back", status == 200 and body.get("kind") == "word", f"{status} {body}")
+    check("the word is there", (db.get_word(temp_id) or {}).get("term") == "hotfix")
+    body, status = post("/api/undo", {"token": deleted["undo"]})
+    check("a used key gives 410", status == 410, str(status))
+    body, status = post("/api/undo", {"token": "made-up key"})
+    check("a made-up key gives 410", status == 410, str(status))
+    db.delete_word(temp_id)
+
+    _, status = post("/api/nonexistent", {})
+    check("an unknown path gives 404", status == 404, str(status))
+
+    server.shutdown()
+
+
+def test_auth():
+    print("\nPassword (COACH_TOKEN)")
+    import importlib
+    from http.server import ThreadingHTTPServer
+    os.environ["COACH_TOKEN"] = "secret-pass"
+    os.environ["COACH_OPEN"] = "0"
+    import web
+    web = importlib.reload(web)
+    web.db = db
+    server = ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{port}"
+
+    def status_of(path, cookie=None):
+        # Through http.client, because urllib follows the redirect itself and we
+        # need to see the answer that carries Set-Cookie
+        conn = http.client.HTTPConnection("127.0.0.1", port)
+        conn.request("GET", path, headers={"Cookie": cookie} if cookie else {})
+        response = conn.getresponse()
+        body = response.read()
+        conn.close()
+        return response.status, body, response.headers
+
+    code, body, _ = status_of("/")
+    check("without the password the page is not served", code == 401, str(code))
+    check("the login page is shown instead", b'name="token"' in body)
+    code, _, _ = status_of("/api/stats")
+    check("without the password the API is closed", code == 401, str(code))
+    code, _, _ = status_of("/app.css")
+    check("the login page's styles are reachable", code == 200, str(code))
+
+    code, _, headers = status_of("/?token=wrong")
+    check("a wrong password does not let you in", code == 401, str(code))
+
+    code, _, headers = status_of("/?token=secret-pass")
+    cookie = headers.get("Set-Cookie") or ""
+    check("the right password redirects into the app", code == 303, str(code))
+    check("the right password sets the cookie", "coach_token=secret-pass" in cookie, cookie)
+    check("the cookie is out of reach of scripts", "HttpOnly" in cookie, cookie)
+
+    code, body, _ = status_of("/", cookie="coach_token=secret-pass")
+    check("with the cookie the page opens", code == 200 and b"English Coach" in body, str(code))
+    code, _, _ = status_of("/api/stats", cookie="coach_token=secret-pass")
+    check("with the cookie the API works", code == 200, str(code))
+
+    server.shutdown()
+    del os.environ["COACH_TOKEN"]
+    importlib.reload(web)
+
+
+def main():
+    print(f"Temporary database: {SANDBOX}")
+    try:
+        test_db()
+        test_review()
+        test_progress()
+        test_undo()
+        test_tools()
+        test_agent_plan_and_memory()
+        test_agent_verify()
+        test_assistant_session()
+        test_collections()
+        test_backup_export()
+        test_quiz()
+        test_api()
+        test_auth()
+    finally:
+        shutil.rmtree(SANDBOX, ignore_errors=True)
+    print(f"\nPassed {passed}, failed {failed}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

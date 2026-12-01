@@ -1,15 +1,21 @@
-"""English Coach — адмінка в браузері. Запуск: python web.py"""
+"""English Coach — the admin panel in a browser. Run it with: python web.py"""
 
 import base64
+import gzip
 import json
 import os
 import re
+import secrets
 import socket
 import threading
 import time
+import traceback
 import webbrowser
+from datetime import date
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs
 
 from dotenv import load_dotenv
 
@@ -17,18 +23,60 @@ load_dotenv()
 
 from coach import db  # noqa: E402
 from coach.agent import EnglishCoach  # noqa: E402
+from coach.assistant import Assistant  # noqa: E402
 from coach.quiz import build_quiz  # noqa: E402
 from coach.tutor import LEVELS, build_card, build_lesson, categories, detect_kind  # noqa: E402
 
-# 127.0.0.1 — лише цей комп'ютер. 0.0.0.0 — ще й інші ваші пристрої через Tailscale.
+# 127.0.0.1 — this computer only. 0.0.0.0 — your other devices over Tailscale too.
 HOST = (os.getenv("COACH_HOST") or "127.0.0.1").strip()
 PORT = int((os.getenv("COACH_PORT") or "8000").strip())
-PAGE = Path(__file__).parent / "web" / "index.html"
-MAX_BODY = 14 * 1024 * 1024  # приблизно 10 МБ файлів у base64
+WEB = Path(__file__).parent / "web"
+PAGE = WEB / "index.html"
+# Files needed for offline use. They are served from the root because a service
+# worker only controls pages at or below its own path.
+STATIC = {"/sw.js": "application/javascript; charset=utf-8",
+          "/manifest.json": "application/manifest+json; charset=utf-8",
+          "/app.js": "application/javascript; charset=utf-8",
+          "/app.css": "text/css; charset=utf-8"}
 MAX_FILES = 8
+# base64 inflates files by about a third, so 10 MB of attachments needs
+# roughly 14 MB of request body.
+MAX_UPLOAD_MB = 10
+MAX_BODY = int(MAX_UPLOAD_MB * 1.4) * 1024 * 1024
+# Open the browser on start (COACH_OPEN=0 — do not)
+OPEN_BROWSER = (os.getenv("COACH_OPEN") or "1").strip() not in ("0", "no", "false")
+# An optional password. While the app lives only inside Tailscale it is not
+# needed; the moment the address reaches anyone else, this is the only lock.
+TOKEN = (os.getenv("COACH_TOKEN") or "").strip()
+COOKIE_NAME = "coach_token"
+# Only what the browser needs to draw the login page itself goes through unlocked
+OPEN_PATHS = ("/manifest.json", "/app.css", "/sw.js")
+# Card fields that can be edited by hand, and the length limit of each
+WORD_TEXT_FIELDS = {"transcription": 120, "part_of_speech": 60, "forms": 300,
+                    "translation": 600, "definition": 600}
 
 coach: EnglishCoach | None = None
 chat_lock = threading.Lock()
+# The assistant keeps its own conversation and its own lock: it can change
+# the vocabulary, so two requests must never run its tools at the same time.
+assistant: Assistant | None = None
+assistant_lock = threading.Lock()
+
+# The shell is cached by the service worker, not by the browser: otherwise a
+# phone would keep showing the old file long after an interface change.
+NO_CACHE = {"Cache-Control": "no-cache"}
+SHELL_FILES = ("index.html", "app.js", "app.css")
+
+
+def build_stamp() -> str:
+    """The shell's build stamp — the newest change date of its files. The page
+    puts it into the /sw.js address, so the worker updates itself."""
+    times = [int((WEB / name).stat().st_mtime) for name in SHELL_FILES if (WEB / name).is_file()]
+    return str(max(times)) if times else "dev"
+
+
+def page_bytes() -> bytes:
+    return PAGE.read_bytes().replace(b'data-build="dev"', f'data-build="{build_stamp()}"'.encode())
 
 
 class ApiError(Exception):
@@ -37,7 +85,7 @@ class ApiError(Exception):
         self.status = status
 
 
-# ---------- Обробники API ----------
+# ---------- API handlers ----------
 
 def chat_start(_):
     global coach
@@ -57,6 +105,52 @@ def chat_send(data):
         return {"reply": coach.reply(text)}
 
 
+def assistant_send(data):
+    """One message to the assistant. It may read the vocabulary freely, but
+    writes only after /api/assistant/confirm."""
+    global assistant
+    text = str(data.get("text", "")).strip()
+    if not text:
+        raise ApiError(400, "Empty message")
+    with assistant_lock:
+        if assistant is None:
+            assistant = Assistant()
+        return assistant.reply(text)
+
+
+def assistant_confirm(_=None):
+    """Unlock the write tools for the rest of this conversation."""
+    global assistant
+    with assistant_lock:
+        if assistant is None:
+            assistant = Assistant()
+        assistant.confirm()
+        return {"ok": True, "writes_allowed": True}
+
+
+def assistant_state(_=None):
+    """What the tab needs on open: the plan, the standing rules, the lock.
+    All three live in the database, so a reload does not lose an unfinished job."""
+    with assistant_lock:
+        return {"plan": db.plan_progress(), "notes": db.notes_list(),
+                "writes_allowed": bool(assistant and assistant.workspace.writes_allowed)}
+
+
+def assistant_plan_clear(_=None):
+    """Drop an unfinished plan the person no longer wants."""
+    with assistant_lock:
+        token = db.plan_drop()
+        return {"ok": True, "plan": db.plan_progress(), "undo": token}
+
+
+def assistant_reset(_=None):
+    """Forget the conversation and lock writing again."""
+    global assistant
+    with assistant_lock:
+        assistant = Assistant()
+        return {"ok": True}
+
+
 def material_create(data):
     text = str(data.get("text", "")).strip()
     files = [f for f in (data.get("files") or []) if isinstance(f, dict) and f.get("data")]
@@ -68,7 +162,7 @@ def material_create(data):
     kind = "text" if not files else kinds[0] if len(files) == 1 else "files"
     lesson = build_lesson(text=text, files=files, max_items=10 if len(files) < 2 else 15)
 
-    # Якщо з матеріалу не вийшов повноцінний урок, просто поповнюємо словник
+    # If the material did not make a full lesson, just add its words to the vocabulary
     if not lesson["sections"] and not lesson["exercises"]:
         added, skipped = [], []
         for item in lesson["items"]:
@@ -115,12 +209,13 @@ def category_rename(category_id, data):
 
 
 def category_delete(category_id):
-    if not db.delete_category(category_id):
+    token = db.delete_category(category_id)
+    if not token:
         raise ApiError(400, f"“{db.FALLBACK_CATEGORY}” cannot be deleted")
-    return category_list()
+    return {**category_list(), "undo": token}
 
 
-# ---------- Колекції ----------
+# ---------- Collections ----------
 
 def collection_list(_=None):
     return {"collections": db.list_collections()}
@@ -149,9 +244,10 @@ def collection_rename(collection_id, data):
 
 
 def collection_delete(collection_id):
-    if not db.delete_collection(collection_id):
+    token = db.delete_collection(collection_id)
+    if not token:
         raise ApiError(404, "Collection not found")
-    return collection_list()
+    return {**collection_list(), "undo": token}
 
 
 def word_collection(word_id, data):
@@ -181,9 +277,9 @@ def material_update(material_id, data):
 
 
 def add_related_words(item: dict) -> list[str]:
-    """Споріднені слова й синоніми одразу потрапляють до словника короткими
-    картками: термін, частина мови, переклад. Без запитів до моделі — повну
-    картку можна зібрати пізніше кнопкою Complete this card."""
+    """Related words and synonyms go straight into the vocabulary as short cards:
+    the term, its part of speech, a translation. No model requests — the full
+    card can be built later with the Complete this card button."""
     added = []
     for entry in list(item.get("family") or []) + list(item.get("synonyms") or []):
         if db.add_light_word(entry, item.get("level", "B1"), item.get("category", "Other")):
@@ -192,7 +288,7 @@ def add_related_words(item: dict) -> list[str]:
 
 
 def word_enrich(word_id, _=None):
-    """Доповнює коротку картку: транскрипція, приклади, споріднені слова, синоніми."""
+    """Fill out a short card: transcription, examples, related words, synonyms."""
     rows = db.query("SELECT term FROM words WHERE id = ?", (word_id,))
     if not rows:
         raise ApiError(404, "Word not found")
@@ -200,7 +296,8 @@ def word_enrich(word_id, _=None):
     if not item:
         raise ApiError(500, "Could not complete the card")
     db.complete_word(word_id, item)
-    return {"ok": True, "added": add_related_words(item)}
+    added = add_related_words(item)
+    return {"ok": True, "added": added, "word": db.get_word(word_id)}
 
 
 def example_add(word_id, data):
@@ -236,7 +333,7 @@ def word_create(data):
     term = str(data.get("term", "")).strip()
     if not term:
         raise ApiError(400, "Enter a word or phrase")
-    # Якщо таке слово вже є, нічого не питаємо в моделі — просто показуємо наявну картку
+    # If the word is already there, ask the model nothing and show the existing card
     existing = db.find_word(term)
     if existing:
         return {"ok": True, "term": existing["term"], "existed": True}
@@ -251,6 +348,16 @@ def word_create(data):
 
 
 def word_update(word_id, data):
+    # The term itself can be renamed: it decides both the lookup and the letter
+    # the card sits under in the vocabulary. The other fields are left alone.
+    if "term" in data:
+        term = str(data["term"]).strip()[:300]
+        if not term:
+            raise ApiError(400, "The word cannot be empty")
+        other = db.find_word(term)
+        if other and other["id"] != word_id:
+            raise ApiError(409, f"“{other['term']}” is already in your vocabulary")
+        db.rename_word(word_id, term)
     if data.get("category") in categories():
         db.execute("UPDATE words SET category = ? WHERE id = ?", (data["category"], word_id))
     if data.get("level") in LEVELS:
@@ -259,24 +366,66 @@ def word_update(word_id, data):
         db.execute("UPDATE words SET note = ? WHERE id = ?", (str(data["note"])[:2000], word_id))
     if "learned" in data:
         db.set_learned(word_id, bool(data["learned"]))
-    return {"ok": True}
+        db.log_activity("learned" if data["learned"] else "resumed", word_id)
+    if "favorite" in data:
+        db.set_favorite(word_id, bool(data["favorite"]))
+    for field, limit in WORD_TEXT_FIELDS.items():
+        if field in data:
+            db.execute(f"UPDATE words SET {field} = ? WHERE id = ?",
+                       (str(data[field]).strip()[:limit], word_id))
+    # Return the updated word so the page can redraw that one card instead of
+    # reloading the whole vocabulary and jumping to it.
+    return {"ok": True, "word": db.get_word(word_id)}
 
 
-def review_grade(word_id, data):
-    """Повторювати ще — ставимо оцінку й лишаємо в черзі. Вивчив — ховаємо картку."""
+def review_action(word_id, data):
+    """An action on a review card — always on a press, never on its own:
+    learned — take it out of reviews, postpone — put it off for a few days,
+    resume — bring a postponed card back into today's queue."""
     if data.get("learned"):
         if not db.set_learned(word_id, True):
             raise ApiError(404, "Word not found")
+        db.log_activity("learned", word_id)
         return {"ok": True, "learned": True}
-    db.grade_word(word_id, int(data.get("grade", 0)))
-    return {"ok": True, "learned": False}
+    if data.get("postpone"):
+        result = db.postpone_word(word_id)
+        if result is None:
+            raise ApiError(404, "Word not found")
+        db.log_activity("postponed", word_id)
+        return {"ok": True, **result}
+    if data.get("resume"):
+        if not db.resume_word(word_id):
+            raise ApiError(404, "Word not found")
+        db.log_activity("resumed", word_id)
+        return {"ok": True, "resumed": True}
+    raise ApiError(400, "Nothing to do with this card")
+
+
+def undo(data):
+    """Restore what was just deleted. The key lasts a day and works once."""
+    kind = db.restore(str(data.get("token", "")))
+    if not kind:
+        raise ApiError(410, "Too late to undo this one")
+    return {"ok": True, "kind": kind}
+
+
+def review_resume_all(_=None):
+    """Bring every postponed card back into today's queue."""
+    return {"ok": True, "resumed": db.resume_all()}
 
 
 def stats(_=None):
+    today = date.today().isoformat()
     return {
         "words": db.query("SELECT COUNT(*) AS n FROM words")[0]["n"],
         "materials": db.query("SELECT COUNT(*) AS n FROM materials")[0]["n"],
-        "due": len(db.due_words()),
+        "due": db.due_count(),
+        "postponed": db.query("SELECT COUNT(*) AS n FROM words WHERE learned = 0 AND due > ?",
+                              (today,))[0]["n"],
+        "study": db.query("SELECT COUNT(*) AS n FROM words WHERE learned = 0")[0]["n"],
+        "favorites": db.query("SELECT COUNT(*) AS n FROM words WHERE favorite = 1 AND learned = 0")[0]["n"],
+        "learned": db.query("SELECT COUNT(*) AS n FROM words WHERE learned = 1")[0]["n"],
+        "today": db.today_progress(),
         "categories": categories(),
         "collections": db.list_collections(),
         "levels": LEVELS,
@@ -290,23 +439,84 @@ def quiz(params):
         raise ApiError(400, str(error)) from None
 
 
+LOGIN_PAGE = """<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>English Coach</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;margin:0;display:grid;place-items:center;
+min-height:100vh;background:#f6f7f9;color:#16181d}form{background:#fff;padding:28px;
+border-radius:14px;box-shadow:0 1px 3px #0002;display:grid;gap:12px;width:min(320px,86vw)}
+h1{font-size:19px;margin:0}input,button{font:inherit;padding:10px 12px;border-radius:9px;
+border:1px solid #d3d7de}button{background:#2d6cdf;color:#fff;border:0;cursor:pointer}
+p{margin:0;color:#6b7280;font-size:14px}</style>
+<form method="get" action="/">
+  <h1>English Coach</h1>
+  <p>Enter the password from your <code>.env</code> file.</p>
+  <input type="password" name="token" autofocus autocomplete="current-password">
+  <button type="submit">Sign in</button>
+</form>
+</html>
+"""
+
+
 class Handler(BaseHTTPRequestHandler):
+    def _authorized(self) -> bool:
+        if not TOKEN:
+            return True
+        morsel = SimpleCookie(self.headers.get("Cookie") or "").get(COOKIE_NAME)
+        return bool(morsel and secrets.compare_digest(morsel.value.encode(), TOKEN.encode()))
+
     def do_GET(self):
         path, _, raw_query = self.path.partition("?")
-        params = dict(p.split("=", 1) for p in raw_query.split("&") if "=" in p)
+        # parse_qs decodes %XX and plus signs itself, so a search with spaces works
+        params = {key: values[0] for key, values in parse_qs(raw_query).items() if values}
+        if TOKEN and (given := params.get("token")):
+            if secrets.compare_digest(given.encode(), TOKEN.encode()):
+                return self._redirect("/", f"{COOKIE_NAME}={TOKEN}; Path=/; Max-Age=31536000"
+                                           "; HttpOnly; SameSite=Lax")
+            return self._send(401, LOGIN_PAGE.encode(), "text/html; charset=utf-8")
+        if path in STATIC and path in OPEN_PATHS:
+            return self._static(path)
+        if not self._authorized():
+            if path.startswith("/api/"):
+                return self._json(401, {"error": "Password required"})
+            return self._send(401, LOGIN_PAGE.encode(), "text/html; charset=utf-8")
         if path in ("/", "/index.html"):
-            return self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+            return self._send(200, page_bytes(), "text/html; charset=utf-8", NO_CACHE)
+        if path in STATIC:
+            return self._static(path)
+        if path == "/api/assistant/state":
+            return self._api(assistant_state)
+        if path == "/api/export":
+            return self._export()
         self._api(lambda: self._get(path, params))
 
     def do_POST(self):
+        if not self._authorized():
+            return self._json(401, {"error": "Password required"})
         length = int(self.headers.get("Content-Length") or 0)
         if length > MAX_BODY:
-            return self._json(413, {"error": "Files are too large (10 MB in total)"})
+            return self._json(413, {"error": f"Files are too large ({MAX_UPLOAD_MB} MB in total)"})
         raw = self.rfile.read(length)
         self._api(lambda: self._post(self.path, json.loads(raw or b"{}")))
 
     def do_DELETE(self):
+        if not self._authorized():
+            return self._json(401, {"error": "Password required"})
         self._api(lambda: self._delete(self.path))
+
+    def _static(self, path):
+        file = WEB / path.lstrip("/")
+        if not file.is_file():
+            return self._json(404, {"error": "Not found"})
+        return self._send(200, file.read_bytes(), STATIC[path], NO_CACHE)
+
+    def _export(self):
+        """The whole vocabulary in one file — so a copy lives off this computer."""
+        body = json.dumps(db.export_all(), ensure_ascii=False, indent=1).encode("utf-8")
+        name = f"english-coach-{date.today().isoformat()}.json"
+        self._send(200, body, "application/json; charset=utf-8",
+                   {"Content-Disposition": f'attachment; filename="{name}"'})
 
     def _get(self, path, params):
         if path == "/api/categories":
@@ -320,8 +530,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/words":
             return {"words": db.list_words()}
         if path == "/api/review":
-            collection = params.get("collection")
-            return {"words": db.due_words(int(collection) if (collection or "").isdigit() else None)}
+            # collection — a collection id or a deck: favorites / learned / study
+            scope = params.get("collection") or ""
+            if scope == "favorites":
+                return {"words": db.favorite_words()}
+            if scope == "learned":
+                return {"words": db.learned_words()}
+            if scope == "study":
+                return {"words": db.study_words()}
+            return {"words": db.due_words(int(scope) if scope.isdigit() else None)}
         if path == "/api/quiz":
             return quiz(params)
         raise ApiError(404, "Not found")
@@ -335,6 +552,12 @@ class Handler(BaseHTTPRequestHandler):
             "/api/words/from-material": material_add_words,
             "/api/categories": category_create,
             "/api/collections": collection_create,
+            "/api/review/resume-all": review_resume_all,
+            "/api/undo": undo,
+            "/api/assistant": assistant_send,
+            "/api/assistant/confirm": assistant_confirm,
+            "/api/assistant/reset": assistant_reset,
+            "/api/assistant/plan/clear": assistant_plan_clear,
         }
         if path in simple:
             return simple[path](data)
@@ -353,7 +576,7 @@ class Handler(BaseHTTPRequestHandler):
         if match := re.fullmatch(r"/api/words/(\d+)", path):
             return word_update(int(match[1]), data)
         if match := re.fullmatch(r"/api/review/(\d+)", path):
-            return review_grade(int(match[1]), data)
+            return review_action(int(match[1]), data)
         raise ApiError(404, "Not found")
 
     def _delete(self, path):
@@ -364,11 +587,15 @@ class Handler(BaseHTTPRequestHandler):
         if match := re.fullmatch(r"/api/categories/(\d+)", path):
             return category_delete(int(match[1]))
         if match := re.fullmatch(r"/api/words/(\d+)", path):
-            db.delete_word(int(match[1]))
-            return {"ok": True}
+            token = db.delete_word(int(match[1]))
+            if not token:
+                raise ApiError(404, "Word not found")
+            return {"ok": True, "undo": token}
         if match := re.fullmatch(r"/api/materials/(\d+)", path):
-            db.execute("DELETE FROM materials WHERE id = ?", (int(match[1]),))
-            return {"ok": True}
+            token = db.delete_material(int(match[1]))
+            if not token:
+                raise ApiError(404, "Lesson not found")
+            return {"ok": True, "undo": token}
         raise ApiError(404, "Not found")
 
     def _api(self, action):
@@ -378,33 +605,61 @@ class Handler(BaseHTTPRequestHandler):
             self._json(error.status, {"error": str(error)})
         except ValueError as error:
             self._json(400, {"error": str(error)})
-        except Exception as error:
-            self._json(500, {"error": str(error)})
+        except Exception:
+            # An unexpected exception may carry a file path or SQL in its text,
+            # so it never reaches the browser — only the terminal, where you see it.
+            print(f"\n--- Error on {self.command} {self.path} ---")
+            traceback.print_exc()
+            self._json(500, {"error": "Something went wrong. Look at the terminal for details."})
 
     def _json(self, status: int, payload: dict):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self._send(status, body, "application/json; charset=utf-8")
 
-    def _send(self, status: int, body: bytes, content_type: str):
+    def _redirect(self, location: str, cookie: str | None = None):
+        self.send_response(303)
+        self.send_header("Location", location)
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _send(self, status: int, body: bytes, content_type: str, extra: dict | None = None):
+        # A vocabulary of ~900 cards is about 700 KB of JSON. Compression cuts
+        # that by almost an order of magnitude, and the browser unpacks it itself.
+        encoding = None
+        if len(body) > 1024 and "gzip" in (self.headers.get("Accept-Encoding") or ""):
+            body, encoding = gzip.compress(body, 6), "gzip"
         self.send_response(status)
         self.send_header("Content-Type", content_type)
+        if encoding:
+            self.send_header("Content-Encoding", encoding)
+        self.send_header("Vary", "Accept-Encoding")
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, *args):  # не засмічуємо термінал логами запитів
+    def log_message(self, *args):  # keep the terminal free of request logs
         pass
 
 
 def main():
     db.init()
+    copy = db.backup()
+    if copy:
+        print(f"Backup of today: {copy.relative_to(Path(__file__).parent)}")
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     url = f"http://127.0.0.1:{PORT}"
     print(f"English Coach is running at {url}  (stop: Ctrl+C)")
     if HOST == "0.0.0.0":
         name = socket.gethostname().lower()
         print(f"From your other devices (Tailscale): http://{name}:{PORT}")
-    webbrowser.open(url)
+    if TOKEN:
+        print(f"Password is on: first visit {url}/?token=… (the value of COACH_TOKEN)")
+    if OPEN_BROWSER:
+        webbrowser.open(url)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

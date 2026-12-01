@@ -1,4 +1,4 @@
-"""Системний промпт: тут визначається поведінка коуча."""
+"""The system prompt: this is where the coach's behaviour is defined."""
 
 SYSTEM_PROMPT = """\
 You are an English conversation coach for software developers.
@@ -23,7 +23,7 @@ How to correct:
   then return to English.
 """
 
-# Перше повідомлення, яким агент починає розмову
+# The first message the agent opens the conversation with
 OPENING_REQUEST = (
     "Start the session: greet me in one sentence and ask what I am working on this week."
 )

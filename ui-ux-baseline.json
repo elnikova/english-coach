@@ -1,0 +1,18 @@
+{
+  "_note": "As of the 2026-11-23 audit. Three numbers are deliberately not zero: destructiveWithoutUndo=1 — deleting your own example inside a card is still irreversible; swallowedError=1 — the silent catch in the inline theme script, where silence is legitimate (localStorage in private mode); titleOnlyHint=3 — hints in title, one of which, the translation on the related-word chips, is out of reach on a phone. The rest must stay at zero.",
+  "nativeDialog": {},
+  "destructiveWithoutUndo": {
+    "web/app.js": 1
+  },
+  "placeholderAsLabel": {},
+  "busyTextWithoutLiveRegion": {},
+  "swallowedError": {
+    "web/index.html": 1
+  },
+  "bareActionLabel": {},
+  "rawServerError": {},
+  "navWithoutRouting": {},
+  "titleOnlyHint": {
+    "web/app.js": 3
+  }
+}

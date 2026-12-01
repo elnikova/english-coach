@@ -1,4 +1,4 @@
-"""Тести зі словника. Генеруються локально, без запитів до моделі."""
+"""Quizzes built from the vocabulary. Made locally, with no model requests."""
 
 import random
 import re
@@ -12,7 +12,7 @@ def _options(words: list[dict], correct: dict, key: str) -> list[str]:
 
 
 def build_quiz(words: list[dict], kind: str, count: int = 10) -> list[dict]:
-    """kind: 'choice' — вибір перекладу, 'gap' — пропуск у реченні."""
+    """kind: 'choice' — pick the translation, 'gap' — fill the gap in a sentence."""
     usable = [w for w in words if w["translation"]]
     if len({w["translation"] for w in usable}) < 4 or len(usable) < 4:
         raise ValueError("You need at least 4 words in your vocabulary for a quiz.")
@@ -21,7 +21,7 @@ def build_quiz(words: list[dict], kind: str, count: int = 10) -> list[dict]:
         if len(questions) >= count:
             break
         if kind == "gap":
-            # Шукаємо приклад, де слово (або його форма) зустрічається дослівно
+            # Look for an example where the word, or a form of it, appears verbatim
             found = None
             for example in random.sample(word["examples"], len(word["examples"])):
                 for form in (example.get("form") or "", word["term"]):

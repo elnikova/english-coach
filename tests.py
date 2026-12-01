@@ -12,6 +12,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -649,6 +650,149 @@ def test_auth():
     importlib.reload(web)
 
 
+def test_session_deck():
+    print("\nOne evening's deck")
+    for i in range(6):
+        db.add_word(card(f"deck{i}", translation_uk="x",
+                         examples=[{"en": "e", "uk": "е"}] if i % 2 else []))
+    returning = db.find_word("deck5")["id"]
+    db.execute("UPDATE words SET reps = 2 WHERE id = ?", (returning,))
+
+    everything = db.due_words()
+    check("without a limit the whole queue comes back", len(everything) >= 6, str(len(everything)))
+    check("a card already on the ladder comes first", everything[0]["id"] == returning,
+          everything[0]["term"])
+
+    session = db.due_words(limit=4)
+    check("a session is only as long as asked", len(session) == 4, str(len(session)))
+    check("and starts with the same card", session[0]["id"] == returning)
+
+    full = db.due_words(complete_only=True)
+    check("short cards can be left out", all(w["examples"] for w in full), str(len(full)))
+    check("and that really drops some", len(full) < len(everything))
+
+    both = db.due_words(limit=2, complete_only=True)
+    check("the two work together", len(both) == 2 and all(w["examples"] for w in both))
+
+    check("short cards are counted", db.incomplete_count() >= 3, str(db.incomplete_count()))
+    nxt = db.next_incomplete()
+    check("the newest stub is offered first", nxt and not db.get_word(nxt["id"])["examples"],
+          str(nxt))
+    check("one that was already tried is skipped",
+          db.next_incomplete({nxt["id"]})["id"] != nxt["id"])
+
+    for i in range(6):
+        if found := db.find_word(f"deck{i}"):
+            db.delete_word(found["id"])
+
+
+def test_import():
+    print("\nReading an export back in")
+    db.add_word(card("already here", translation_uk="вже є"))
+    exported = {
+        "app": "english-coach",
+        "categories": ["Everyday", "Brand new category"],
+        "collections": [{"id": 99, "name": "From the file"}],
+        "words": [
+            {"term": "greenfield", "translation": "з нуля", "level": "B2", "category": "Everyday",
+             "examples": [{"en": "a greenfield project", "uk": "проєкт з нуля"}],
+             "note": "my own note", "favorite": 1, "collections": [99]},
+            {"term": "already here", "translation": "ЩОСЬ ІНШЕ"},
+        ],
+        "materials": [{"title": "Imported lesson", "source_type": "text",
+                       "lesson": {"level": "B1", "items": [], "sections": [], "exercises": []}}],
+    }
+    counts = db.import_all(exported)
+    check("new words are added", counts["words"] == 1, str(counts))
+    check("the ones already here are counted, not changed", counts["skipped"] == 1, str(counts))
+    check("an existing card keeps its own translation",
+          db.find_word("already here")["translation"] == "вже є",
+          db.find_word("already here")["translation"])
+    added = db.find_word("greenfield")
+    check("the card really arrived", bool(added))
+    check("with its note", added["note"] == "my own note", added["note"])
+    check("and its star", added["favorite"] == 1)
+    with_collections = db.get_word(added["id"])
+    check("collections come over by name", len(with_collections["collections"]) == 1,
+          str(with_collections["collections"]))
+    check("a new category is created", "Brand new category" in db.category_names())
+    check("a lesson is brought in", counts["lessons"] == 1, str(counts))
+
+    # Reading the same file twice must not double anything
+    again = db.import_all(exported)
+    check("a second read adds nothing", again["words"] == 0 and again["lessons"] == 0, str(again))
+    check("and says so", again["skipped"] == 2, str(again))
+
+    try:
+        db.import_all({"nothing": "useful"})
+        check("a file that is not an export is refused", False, "it was accepted")
+    except ValueError as error:
+        check("a file that is not an export is refused", "export" in str(error).lower())
+
+    db.delete_word(added["id"])
+    db.delete_word(db.find_word("already here")["id"])
+
+
+def test_filler():
+    """The background job that fills out short cards, with the model stubbed."""
+    print("\nFilling out short cards")
+    from coach import filler as module
+    built = []
+
+    def fake_card(term, hint=""):
+        built.append(term)
+        if term == "impossible":
+            raise module.LlmError("the model returned nothing")
+        return {"term": term, "transcription": "/x/", "part_of_speech": "noun",
+                "forms": "", "translation_uk": "x", "definition_en": "x",
+                "level": "B1", "category": "Other",
+                "examples": [{"en": "an example", "uk": "приклад"}],
+                "family": [], "synonyms": []}
+
+    real_card, real_pause = module.build_card, module.PAUSE
+    module.build_card, module.PAUSE = fake_card, 0.01
+    try:
+        for term in ("stub one", "stub two", "impossible"):
+            db.add_word(card(term, translation_uk="x", examples=[]))
+        before = db.incomplete_count()
+        check("the stubs are counted", before >= 3, str(before))
+
+        job = module.Filler()
+        check("it starts", job.start() is True)
+        check("it refuses to start twice", job.start() is False)
+        for _ in range(100):
+            if not job.running:
+                break
+            time.sleep(0.1)
+        check("it finished on its own", job.running is False)
+        check("every stub was tried", set(built) >= {"stub one", "stub two", "impossible"}, str(built))
+        check("the ones it could build are filled in",
+              bool(db.find_word("stub one")["examples"]), str(db.find_word("stub one")["examples"]))
+        check("the one it could not is counted apart", job.failed == 1, str(job.state()))
+        check("and is not retried for ever", built.count("impossible") == 1, str(built))
+        check("only the one it could not build is left", db.incomplete_count() == 1,
+              str(db.incomplete_count()))
+
+        # Stop has to be felt even mid-sleep
+        db.add_word(card("stub three", translation_uk="x", examples=[]))
+        module.PAUSE = 30
+        job2 = module.Filler()
+        job2.start()
+        time.sleep(0.5)
+        job2.stop()
+        for _ in range(40):
+            if not job2.running:
+                break
+            time.sleep(0.1)
+        check("Stop is obeyed without waiting out the pause", job2.running is False)
+        check("and says so", "Stopped" in job2.state()["message"], job2.state()["message"])
+    finally:
+        module.build_card, module.PAUSE = real_card, real_pause
+        for term in ("stub one", "stub two", "impossible", "stub three"):
+            if found := db.find_word(term):
+                db.delete_word(found["id"])
+
+
 def test_one_list_of_levels():
     print("\nLevels, indexes and error texts")
     from coach import tools as toolkit
@@ -771,6 +915,9 @@ def main():
         test_backup_export()
         test_quiz()
         test_api()
+        test_session_deck()
+        test_filler()
+        test_import()
         test_one_list_of_levels()
         test_auth()
         test_other_sites()

@@ -123,6 +123,10 @@
             <button class="btn" id="col-toggle" type="button">Collections</button>
             <a class="btn" id="w-export" href="/api/export" download
                title="Save everything — words, lessons, collections — as one JSON file">↓ Export</a>
+            <input type="file" id="w-import" class="vh" accept="application/json,.json"
+                   aria-label="Choose an export file to read back in">
+            <label class="btn filebtn" for="w-import"
+                   title="Read an export file back in. It only adds: nothing you have is overwritten">↑ Import</label>
           </div>
         </div>
         <div class="seg" id="f-pos" role="group" aria-label="Part of speech" style="margin-top:12px"></div>
@@ -152,6 +156,14 @@
       <div class="error" id="col-error" hidden></div>
     </div>
 
+    <div class="card fill" id="w-fill" hidden>
+      <div class="row" style="justify-content:space-between">
+        <span id="w-fill-text"></span>
+        <button class="btn sm" id="w-fill-go" type="button"></button>
+      </div>
+      <div class="muted small" id="w-fill-note" role="status" aria-live="polite"></div>
+    </div>
+
     <div class="words" id="words-list" style="margin-top:18px"></div>
   </section>
 
@@ -178,6 +190,17 @@
           <span class="label">Level</span>
           <select id="rv-level" aria-label="Level to review"></select>
         </div>
+        <div class="fgroup">
+          <span class="label">Cards tonight</span>
+          <select id="rv-size" aria-label="How many cards in one session"></select>
+        </div>
+        <label class="fgroup check" for="rv-full">
+          <span class="label">Skip short cards</span>
+          <span class="row" style="gap:6px">
+            <input type="checkbox" id="rv-full">
+            <span class="muted small" id="rv-full-note"></span>
+          </span>
+        </label>
         <button class="btn" id="rv-shuffle" type="button" title="Shuffle the cards in this deck">⇄ Shuffle</button>
       </div>
       <div class="row" id="rv-postponed" style="margin-top:12px" hidden>

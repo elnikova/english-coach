@@ -409,6 +409,82 @@ def export_all() -> dict:
     }
 
 
+def import_all(data: dict) -> dict:
+    """Read an export back in. Only adds — nothing here overwrites or deletes.
+
+    A card that is already in the vocabulary is left exactly as it is, so a file
+    from last month cannot undo this month's edits. The point is to get a
+    vocabulary back onto a fresh machine, not to merge two of them.
+    """
+    if not isinstance(data, dict) or not isinstance(data.get("words"), list):
+        raise ValueError("This is not an English Coach export file")
+
+    counts = {"words": 0, "skipped": 0, "collections": 0, "categories": 0, "lessons": 0}
+
+    known = {name.lower() for name in category_names()}
+    for name in data.get("categories") or []:
+        if isinstance(name, str) and name.strip() and name.strip().lower() not in known:
+            add_category(name.strip()[:40])
+            known.add(name.strip().lower())
+            counts["categories"] += 1
+
+    # Collections are matched by name: the ids in the file mean nothing here
+    by_name = {c["name"].lower(): c["id"] for c in list_collections()}
+    file_ids: dict[int, int] = {}
+    for entry in data.get("collections") or []:
+        name = str((entry or {}).get("name") or "").strip()[:40]
+        if not name:
+            continue
+        if name.lower() not in by_name:
+            by_name[name.lower()] = add_collection(name)
+            counts["collections"] += 1
+        if (entry or {}).get("id") is not None:
+            file_ids[entry["id"]] = by_name[name.lower()]
+
+    for word in data["words"]:
+        if not isinstance(word, dict) or not str(word.get("term") or "").strip():
+            continue
+        item = {
+            "term": word["term"],
+            "transcription": word.get("transcription", ""),
+            "part_of_speech": word.get("part_of_speech", ""),
+            "forms": word.get("forms", ""),
+            # the export writes the stored names, which differ from the model's
+            "translation_uk": word.get("translation", ""),
+            "definition_en": word.get("definition", ""),
+            "level": word.get("level", "B1"),
+            "category": word.get("category", FALLBACK_CATEGORY),
+            "examples": word.get("examples") or [],
+            "family": word.get("family") or [],
+            "synonyms": word.get("synonyms") or [],
+        }
+        word_id = add_word(item)
+        if not word_id:
+            counts["skipped"] += 1
+            continue
+        counts["words"] += 1
+        if word.get("note"):
+            execute("UPDATE words SET note = ? WHERE id = ?", (str(word["note"])[:2000], word_id))
+        for key in ("learned", "favorite"):
+            if word.get(key):
+                execute(f"UPDATE words SET {key} = 1 WHERE id = ?", (word_id,))
+        for old_id in word.get("collections") or []:
+            if new_id := file_ids.get(old_id):
+                execute("INSERT OR IGNORE INTO word_collections (word_id, collection_id)"
+                        " VALUES (?,?)", (word_id, new_id))
+
+    titles = {m["title"].lower() for m in list_materials()}
+    for material in data.get("materials") or []:
+        title = str((material or {}).get("title") or "").strip()
+        if not title or title.lower() in titles or not isinstance(material.get("lesson"), dict):
+            continue
+        add_material(title, material.get("source_type", "text"), material.get("source_text", ""),
+                     material.get("file_name", ""), material["lesson"])
+        titles.add(title.lower())
+        counts["lessons"] += 1
+    return counts
+
+
 def query(sql: str, params: tuple = ()) -> list[dict]:
     with closing(connect()) as conn:
         return [dict(row) for row in conn.execute(sql, params)]
@@ -722,17 +798,49 @@ def set_related(word_id: int, family: list, synonyms: list) -> bool:
     return True
 
 
-def due_words(collection_id: int | None = None) -> list[dict]:
-    """Words due today. Learned ones are left out — they wait in the vocabulary."""
-    today = date.today().isoformat()
+# A card with no examples is a stub: the word and its translation, nothing to
+# study from. Half a vocabulary can look like this after importing lists.
+COMPLETE = "w.examples NOT IN ('[]', '')"
+
+
+def due_words(collection_id: int | None = None, limit: int | None = None,
+              complete_only: bool = False) -> list[dict]:
+    """Words due today, in the order a session should go through them.
+
+    Learned ones are left out. Cards that have already been round the ladder
+    come first — they came back for a reason — and new ones follow. With a
+    limit this is one evening's deck rather than everything at once: a queue of
+    a thousand cards is not a queue, it is a wall.
+    """
+    where = ["w.learned = 0", "w.due <= ?"]
+    params: list = [date.today().isoformat()]
+    source = "words w"
     if collection_id:
-        rows = query(
-            "SELECT w.* FROM words w JOIN word_collections wc ON wc.word_id = w.id"
-            " WHERE wc.collection_id = ? AND w.learned = 0 AND w.due <= ?"
-            " ORDER BY w.due, w.id", (collection_id, today))
-    else:
-        rows = query("SELECT * FROM words WHERE learned = 0 AND due <= ? ORDER BY due, id", (today,))
-    return _with_collections([_word(r) for r in rows])
+        source = "words w JOIN word_collections wc ON wc.word_id = w.id"
+        where.append("wc.collection_id = ?")
+        params.append(collection_id)
+    if complete_only:
+        where.append(COMPLETE)
+    sql = (f"SELECT w.* FROM {source} WHERE " + " AND ".join(where)
+           + " ORDER BY (w.reps = 0), w.due, w.id")
+    if limit:
+        sql += " LIMIT ?"
+        params.append(int(limit))
+    return _with_collections([_word(r) for r in query(sql, tuple(params))])
+
+
+def incomplete_count() -> int:
+    """How many cards are still only a word and a translation."""
+    return query(f"SELECT COUNT(*) AS n FROM words w WHERE NOT {COMPLETE}")[0]["n"]
+
+
+def next_incomplete(skip: set[int] | None = None) -> dict | None:
+    """The next stub to fill out, newest first — those are the ones you just added."""
+    rows = query(f"SELECT id, term FROM words w WHERE NOT {COMPLETE} ORDER BY id DESC LIMIT 200")
+    for row in rows:
+        if not skip or row["id"] not in skip:
+            return row
+    return None
 
 
 def due_count() -> int:
@@ -741,11 +849,18 @@ def due_count() -> int:
                  (date.today().isoformat(),))[0]["n"]
 
 
-def study_words() -> list[dict]:
+def study_words(limit: int | None = None, complete_only: bool = False) -> list[dict]:
     """Every card still in study, whatever its due date — for when you want to
     go through all of them, not only what is scheduled for today."""
-    rows = query("SELECT * FROM words WHERE learned = 0 ORDER BY term COLLATE NOCASE")
-    return _with_collections([_word(r) for r in rows])
+    sql = "SELECT w.* FROM words w WHERE w.learned = 0"
+    if complete_only:
+        sql += f" AND {COMPLETE}"
+    sql += " ORDER BY w.term COLLATE NOCASE"
+    params: tuple = ()
+    if limit:
+        sql += " LIMIT ?"
+        params = (int(limit),)
+    return _with_collections([_word(r) for r in query(sql, params)])
 
 
 def get_word(word_id: int) -> dict | None:

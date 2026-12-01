@@ -109,19 +109,30 @@ async function reviewFromCache(url, cache) {
   }
   const {words} = await snapshot.json();
   const scope = url.searchParams.get('collection') || '';
+  const size = Number(url.searchParams.get('size') || 0);
+  const full = url.searchParams.get('complete') === '1';
   const today = new Date().toISOString().slice(0, 10);
-  let deck;
+  const complete = (w) => (w.examples || []).length > 0;
+  let deck, due = null;
   if (scope === 'favorites') {
     deck = words.filter((w) => w.favorite && !w.learned);
   } else if (scope === 'learned') {
     deck = words.filter((w) => w.learned);
   } else if (scope === 'study') {
-    deck = words.filter((w) => !w.learned);
+    deck = words.filter((w) => !w.learned && (!full || complete(w)));
   } else {
     deck = words.filter((w) => !w.learned && (!w.due || w.due <= today));
+    due = deck.length;                       // before the session is cut out of it
     if (scope) deck = deck.filter((w) => (w.collections || []).includes(Number(scope)));
+    if (full) deck = deck.filter(complete);
+    // The same order as the server: cards already on the ladder come back first
+    deck.sort((a, b) => ((a.reps ? 0 : 1) - (b.reps ? 0 : 1))
+                        || String(a.due).localeCompare(String(b.due)) || a.id - b.id);
   }
-  return new Response(JSON.stringify({words: deck, offline: true}),
+  if (size > 0) deck = deck.slice(0, size);
+  const body = {words: deck, offline: true};
+  if (due !== null) body.due_total = due;
+  return new Response(JSON.stringify(body),
     {headers: {'Content-Type': 'application/json', 'X-Coach-Cache': '1'}});
 }
 

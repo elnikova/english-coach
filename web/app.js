@@ -1206,9 +1206,89 @@ function showSkeleton(box, count = 8) {
   box.setAttribute('aria-busy', 'true');
 }
 
+/* Cards that are only a word and a translation. Completing one is a request to
+   the model, so five hundred of them is not something anyone will click through:
+   the server works down the list on its own and this only shows where it is.
+   Polling stops the moment the job does, or the view is left. */
+let fillTimer = null;
+function drawFill(state) {
+  const box = $('w-fill'), go = $('w-fill-go'), note = $('w-fill-note');
+  go.hidden = false;
+  const left = state ? state.left : (meta.incomplete || 0);
+  if (!left && !(state && state.running)) { box.hidden = true; return; }
+  box.hidden = false;
+  if (state && state.running) {
+    $('w-fill-text').textContent =
+      `Filling in cards… ${state.done} done, ${left} left`
+      + (state.failed ? `, ${state.failed} could not be built` : '');
+    go.textContent = 'Stop';
+    note.textContent = state.current ? 'Now: ' + state.current : (state.message || '');
+  } else {
+    $('w-fill-text').textContent =
+      `${left} ${left === 1 ? 'card has' : 'cards have'} only a translation —`
+      + ' no examples, no transcription.';
+    go.textContent = 'Fill them in';
+    note.textContent = (state && state.message)
+      || 'It runs on the computer, slowly enough for the free limit.'
+         + ' You can close this tab.';
+  }
+}
+async function pollFill() {
+  clearTimeout(fillTimer);
+  if (!$('words').classList.contains('on')) return;     // not looking: stop asking
+  try {
+    const state = await api('/api/complete');
+    drawFill(state);
+    if (state.running) fillTimer = setTimeout(pollFill, 5000);
+    else refreshStats();
+  } catch (e) { /* offline: the line simply stops updating */ }
+}
+$('w-fill-go').onclick = async () => {
+  const stopping = $('w-fill-go').textContent === 'Stop';
+  $('w-fill-go').disabled = true;
+  try {
+    drawFill(await api('/api/complete', {body: {action: stopping ? 'stop' : 'start'}}));
+    if (!stopping) fillTimer = setTimeout(pollFill, 2000);
+  } catch (err) { $('w-fill-note').textContent = errorText(err); }
+  $('w-fill-go').disabled = false;
+};
+
+/* Reading an export back in. It only adds, so there is nothing to confirm —
+   but there is something to report, because "nothing happened" and "all of it
+   was already here" look the same otherwise. */
+$('w-import').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  const note = $('w-fill-note');
+  $('w-fill').hidden = false;
+  $('w-fill-text').textContent = `Reading ${file.name}…`;
+  try {
+    const data = JSON.parse(await file.text());
+    const res = await api('/api/import', {body: {file: data}});
+    const parts = [
+      res.words && `${res.words} new ${res.words === 1 ? 'card' : 'cards'}`,
+      res.collections && `${res.collections} collections`,
+      res.categories && `${res.categories} categories`,
+      res.lessons && `${res.lessons} lessons`,
+    ].filter(Boolean);
+    allWords = [];
+    await loaders.words();      // redraws this line, so the result is written after it
+    $('w-fill').hidden = false;
+    $('w-fill-text').textContent = parts.length ? 'Added ' + parts.join(', ') + '.'
+                                                : 'Everything in that file was already here.';
+    $('w-fill-go').hidden = true;
+    note.textContent = res.skipped ? `${res.skipped} ${res.skipped === 1 ? 'card was' : 'were'}`
+                                     + ' already in your vocabulary and left exactly as it is.' : '';
+  } catch (err) {
+    $('w-fill-text').textContent = 'Could not read that file.';
+    note.textContent = errorText(err);
+  }
+});
+
 loaders.words = async () => {
   if (!allWords.length) showSkeleton($('words-list'));
-  await refreshStats(); fillFilters();
+  await refreshStats(); fillFilters(); drawFill(null); pollFill();
   try {
     allWords = (await api('/api/words')).words;
     allWords.sort((a, b) => a.term.localeCompare(b.term, 'en', {sensitivity: 'base'}));
@@ -1406,6 +1486,16 @@ $('rv-level').addEventListener('change', (e) => {
   reviewLevel = e.target.value;
   loaders.review();
 });
+$('rv-size').addEventListener('change', (e) => {
+  reviewSize = e.target.value;
+  try { localStorage.setItem('reviewSize', reviewSize); } catch (err) {}
+  loaders.review();
+});
+$('rv-full').addEventListener('change', (e) => {
+  reviewFull = e.target.checked;
+  try { localStorage.setItem('reviewFull', reviewFull ? '1' : '0'); } catch (err) {}
+  loaders.review();
+});
 // Keys: space shows the answer, 1 and 2 act on the card, arrows flip through
 document.addEventListener('keydown', (e) => {
   if (!$('review').classList.contains('on') || !reviewActions) return;
@@ -1483,6 +1573,17 @@ const reviewSummary = () => {
 };
 const applyReviewPanel = setupFilterPanel('rv-panel', 'rv-ftoggle', reviewSummary);
 
+/* One evening's deck. A thousand cards due is not a queue, it is a wall: the
+   session is what turns it into something a person can finish. Kept per device,
+   like the theme — a phone on the bus is not a laptop in the evening. */
+const SESSION_SIZES = [['10', '10'], ['20', '20'], ['30', '30'], ['50', '50'], ['0', 'All']];
+let reviewSize = '20', reviewFull = false;
+try {
+  const kept = localStorage.getItem('reviewSize');
+  if (kept !== null && SESSION_SIZES.some(([v]) => v === kept)) reviewSize = kept;
+  reviewFull = localStorage.getItem('reviewFull') === '1';
+} catch (e) { /* private mode: the defaults above stand */ }
+
 loaders.review = async () => {
   const stage = $('review-stage');
   reviewActions = null;
@@ -1527,9 +1628,15 @@ loaders.review = async () => {
     ...(meta.levels || []).map((lvl) => h('option', {value: lvl}, lvl)));
   $('rv-level').value = (meta.levels || []).includes(keepLevel) ? keepLevel : '';
   reviewLevel = $('rv-level').value;
+
+  $('rv-size').replaceChildren(...SESSION_SIZES.map(([value, label]) =>
+    h('option', {value, selected: value === reviewSize}, label)));
+  $('rv-full').checked = reviewFull;
+  $('rv-full-note').textContent = meta.incomplete
+    ? `${meta.incomplete} have only a translation` : '';
   applyReviewPanel();   // the collapsed panel's summary has to show the fresh choice
 
-  let cards = [], index = 0, done = 0, postponed = 0;
+  let cards = [], index = 0, done = 0, postponed = 0, dueTotal = null;
 
   // How many cards were put off by hand, shown together with the bring-them-back
   // button, so nothing postponed is ever lost for good.
@@ -1554,8 +1661,13 @@ loaders.review = async () => {
   };
   const sides = new Map();  // so that in Random mode the side stays put when you flip back
   try {
-    const path = '/api/review' + (reviewCollection ? '?collection=' + reviewCollection : '');
-    cards = (await api(path)).words
+    const query = new URLSearchParams();
+    if (reviewCollection) query.set('collection', reviewCollection);
+    if (reviewSize !== '0') query.set('size', reviewSize);
+    if (reviewFull) query.set('complete', '1');
+    const answer = await api('/api/review' + (query.toString() ? '?' + query : ''));
+    dueTotal = answer.due_total;
+    cards = answer.words
       .filter((w) => !reviewPos || posGroup(w) === reviewPos)
       .filter((w) => !reviewLevel || w.level === reviewLevel);
   } catch (err) { return stage.replaceChildren(h('div', {class: 'error'}, 'Error: ' + err.message)); }
@@ -1582,7 +1694,9 @@ loaders.review = async () => {
       reviewActions = null;
       const special = reviewCollection === 'favorites' ? 'favourites'
                     : reviewCollection === 'learned' ? 'learned' : '';
-      const title = total ? (browsing ? 'All of them are back in study' : 'All done!')
+      const moreWaiting = dueTotal != null && total && dueTotal > total ? dueTotal - total : 0;
+      const title = total ? (browsing ? 'All of them are back in study'
+                                      : moreWaiting ? 'Done for today' : 'All done!')
                           : special === 'favourites' ? 'No favourites yet'
                           : special === 'learned' ? 'Nothing learned yet'
                           : 'Nothing to review';
@@ -1590,7 +1704,10 @@ loaders.review = async () => {
         .filter(Boolean).join(', ');
       const text = total
         ? (summary ? summary + '.' : `Cards: ${total}.`)
-          + (browsing || special ? '' : ' Come back tomorrow, or switch to Everything in study.')
+          + (browsing || special ? ''
+             : moreWaiting ? ` ${moreWaiting} more are waiting — come back tomorrow,`
+                             + ' or pick a bigger session above.'
+             : ' Come back tomorrow, or switch to Everything in study.')
         : special === 'favourites'
           ? 'Tap the star on a card to collect the ones you want to come back to.'
           : special === 'learned'

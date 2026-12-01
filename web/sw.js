@@ -9,7 +9,9 @@
 const BUILD = new URL(self.location.href).searchParams.get('v') || 'dev';
 const VERSION = 'coach-' + BUILD;
 const SHELL = VERSION + '-shell';   // page, styles, script, manifest
-const DATA = VERSION + '-data';     // /api responses
+// The data snapshot is not tied to the build: the interface changing is no
+// reason to throw away the vocabulary you could read on the train.
+const DATA = 'coach-data';          // /api responses
 
 const SHELL_PATHS = ['/', '/app.css', '/app.js', '/manifest.json'];
 // What is kept offline. /api/review is not cached on its own: the deck is
@@ -27,23 +29,45 @@ self.addEventListener('install', (event) => {
 
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
-    // Drop the caches of earlier versions so they do not pile up
+    // Drop the shells of earlier versions so they do not pile up
     for (const name of await caches.keys()) {
-      if (!name.startsWith(VERSION)) await caches.delete(name);
+      if (name !== DATA && !name.startsWith(VERSION)) await caches.delete(name);
     }
     await self.clients.claim();
   })());
 });
 
-/* The shell: served from the cache at once, with a fresh copy quietly stored for next time. */
+/* The shell: served from the cache at once, with a fresh copy quietly stored
+   for next time. That is what makes the app open instantly and work with the
+   laptop off — but it also means the copy on screen is the previous one. So
+   whenever the fresh page turns out to be newer, the page is told, and it
+   offers to reload. Without that, a change needed two reloads to appear and
+   looked like it had not been saved. */
 async function shellFirst(request, key) {
   const cache = await caches.open(SHELL);
   const cached = await cache.match(key);
-  const fresh = fetch(request).then((response) => {
-    if (response.ok) cache.put(key, response.clone());
+  const fresh = fetch(request).then(async (response) => {
+    if (response.ok) {
+      await cache.put(key, response.clone());
+      if (key === '/') await announceNewBuild(response.clone());
+    }
     return response;
   }).catch(() => null);
   return cached || (await fresh) || new Response('Offline', {status: 503});
+}
+
+/* The server stamps the page with the date of the newest interface file. If the
+   stamp that just arrived is not the one this worker was installed with, a
+   newer version is on the laptop. */
+async function announceNewBuild(response) {
+  let stamp = '';
+  try {
+    stamp = (/data-build="([^"]+)"/.exec(await response.text()) || [])[1] || '';
+  } catch (error) { return; }
+  if (!stamp || stamp === BUILD) return;
+  for (const client of await self.clients.matchAll({includeUncontrolled: true})) {
+    client.postMessage({type: 'new-build', build: stamp});
+  }
 }
 
 /* Mark answers built from the cache: that is how the page knows it is showing

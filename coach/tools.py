@@ -15,9 +15,8 @@ request and code is a guarantee:
 """
 
 from . import db
-from .tutor import build_card
+from .tutor import LEVELS, build_card   # one list for the whole app
 
-LEVELS = ["A1", "A2", "B1", "B2", "C1", "C2"]
 MAX_SEARCH = 25
 
 

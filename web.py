@@ -2,6 +2,7 @@
 
 import base64
 import gzip
+import ipaddress
 import json
 import os
 import re
@@ -49,6 +50,12 @@ OPEN_BROWSER = (os.getenv("COACH_OPEN") or "1").strip() not in ("0", "no", "fals
 # needed; the moment the address reaches anyone else, this is the only lock.
 TOKEN = (os.getenv("COACH_TOKEN") or "").strip()
 COOKIE_NAME = "coach_token"
+# Names this app answers to, besides this machine's own and anything on
+# Tailscale. Add your own with COACH_HOSTS=name1,name2 if you reach it some
+# other way; a name nobody expects is how a website makes your browser talk to
+# a server on your own computer.
+ALLOWED_HOSTS = {h.strip().lower() for h in (os.getenv("COACH_HOSTS") or "").split(",") if h.strip()}
+HOST_SUFFIXES = (".ts.net", ".local", ".localhost", ".internal")
 # Only what the browser needs to draw the login page itself goes through unlocked
 OPEN_PATHS = ("/manifest.json", "/app.css", "/sw.js")
 # Card fields that can be edited by hand, and the length limit of each
@@ -324,7 +331,16 @@ def material_add_words(data):
         raise ApiError(404, "Material not found")
     items = material["lesson"]["items"]
     indexes = data.get("indexes")
-    chosen = items if indexes is None else [items[i] for i in indexes if 0 <= i < len(items)]
+    if indexes is None:
+        chosen = items
+    else:
+        if not isinstance(indexes, list):
+            raise ApiError(400, "indexes must be a list of numbers")
+        # Anything that is not a whole number in range is dropped rather than
+        # thrown at the list, which used to end in a 500
+        wanted = [i for i in indexes if isinstance(i, int) and not isinstance(i, bool)
+                  and 0 <= i < len(items)]
+        chosen = [items[i] for i in wanted]
     added = sum(1 for item in chosen if db.add_word(item, material["id"]))
     return {"added": added, "skipped": len(chosen) - added}
 
@@ -403,7 +419,11 @@ def review_action(word_id, data):
 
 def undo(data):
     """Restore what was just deleted. The key lasts a day and works once."""
-    kind = db.restore(str(data.get("token", "")))
+    try:
+        kind = db.restore(str(data.get("token", "")))
+    except db.RestoreConflict as clash:
+        # Undo is never allowed to delete something newer to make room
+        raise ApiError(409, str(clash)) from None
     if not kind:
         raise ApiError(410, "Too late to undo this one")
     return {"ok": True, "kind": kind}
@@ -460,6 +480,52 @@ p{margin:0;color:#6b7280;font-size:14px}</style>
 
 
 class Handler(BaseHTTPRequestHandler):
+    def _host_known(self) -> bool:
+        """Refuse a request addressed to a name this app does not answer to.
+
+        The app has no password by default, so anything that can reach it can
+        change the vocabulary. A website cannot read our answers, but it can
+        point a name of its own at this computer and have the browser send the
+        request — this is the check that stops that.
+        """
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip().lower().strip("[]")
+        if not host or host == "localhost" or host in ALLOWED_HOSTS:
+            return True
+        if host == socket.gethostname().lower() or host.endswith(HOST_SUFFIXES):
+            return True
+        try:
+            ipaddress.ip_address(host)      # a plain address cannot be re-pointed
+            return True
+        except ValueError:
+            print(f"Refused a request addressed to “{host}”. If that is really you,"
+                  f" add it in .env:  COACH_HOSTS={host}")
+            return False
+
+    def _same_page(self) -> bool:
+        """Is this change coming from our own page, or from another site?
+
+        Browsers tell us where a request started. A page on another address —
+        even another port on this same computer — must not be able to add,
+        delete or unlock anything here.
+        """
+        site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if site and site != "same-origin" and site != "none":
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin or origin == "null":
+            return True      # curl, or a plain navigation: no other site involved
+        return origin.split("//", 1)[-1].lower() == (self.headers.get("Host") or "").lower()
+
+    def _allowed(self) -> bool:
+        """Every request: the right name. Changes: our own page as well."""
+        if not self._host_known():
+            self._json(403, {"error": "This address is not one the app answers to"})
+            return False
+        if self.command in ("POST", "DELETE", "PUT", "PATCH") and not self._same_page():
+            self._json(403, {"error": "This change did not come from the app's own page"})
+            return False
+        return True
+
     def _authorized(self) -> bool:
         if not TOKEN:
             return True
@@ -467,6 +533,8 @@ class Handler(BaseHTTPRequestHandler):
         return bool(morsel and secrets.compare_digest(morsel.value.encode(), TOKEN.encode()))
 
     def do_GET(self):
+        if not self._allowed():
+            return
         path, _, raw_query = self.path.partition("?")
         # parse_qs decodes %XX and plus signs itself, so a search with spaces works
         params = {key: values[0] for key, values in parse_qs(raw_query).items() if values}
@@ -492,6 +560,8 @@ class Handler(BaseHTTPRequestHandler):
         self._api(lambda: self._get(path, params))
 
     def do_POST(self):
+        if not self._allowed():
+            return
         if not self._authorized():
             return self._json(401, {"error": "Password required"})
         length = int(self.headers.get("Content-Length") or 0)
@@ -501,6 +571,8 @@ class Handler(BaseHTTPRequestHandler):
         self._api(lambda: self._post(self.path, json.loads(raw or b"{}")))
 
     def do_DELETE(self):
+        if not self._allowed():
+            return
         if not self._authorized():
             return self._json(401, {"error": "Password required"})
         self._api(lambda: self._delete(self.path))
@@ -645,11 +717,29 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def keep_backing_up():
+    """One copy a day, for as long as the app runs.
+
+    It used to be made only at start-up, so a server left running for a month
+    kept the copy from the day it was started and nothing else.
+    """
+    while True:
+        time.sleep(1800)
+        try:
+            db.backup()
+        except Exception as error:      # a failed copy must never stop the app
+            print(f"Could not make today's backup: {error}")
+
+
 def main():
     db.init()
+    swept = db.sweep_orphans()
+    if swept:
+        print(f"Tidied up {swept} collection entries that pointed at nothing.")
     copy = db.backup()
     if copy:
         print(f"Backup of today: {copy.relative_to(Path(__file__).parent)}")
+    threading.Thread(target=keep_backing_up, daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     url = f"http://127.0.0.1:{PORT}"
     print(f"English Coach is running at {url}  (stop: Ctrl+C)")

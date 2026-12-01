@@ -9,7 +9,9 @@ is a reason to lower the baseline so it cannot rise again.
 
 Nothing to install: the standard library is enough. The patterns are ordinary
 regular expressions with lookahead; a check with "multiline": true runs over the
-whole text, the rest run line by line.
+whole text, the rest run line by line. A check with "trigger" instead of
+"pattern" counts the opposite: lines that match it and have no "unless" within
+the "window" lines above — for faults that are an absence rather than a shape.
 """
 
 import json
@@ -27,13 +29,35 @@ def targets(config: dict, check: dict) -> list[Path]:
     return [ROOT / name for name in config["include"] if name not in skip]
 
 
-def count(path: Path, pattern: str, multiline: bool) -> int:
+def unguarded(text: str, check: dict) -> int:
+    """Count calls that have no guard near them.
+
+    Some faults are not a pattern in a line but the absence of one around it —
+    a request with no try/catch above it, for instance. A plain expression
+    cannot look back over several lines, so this does: every line matching
+    "trigger" counts unless "unless" appears within the "window" lines before it.
+    """
+    trigger, unless = re.compile(check["trigger"]), re.compile(check["unless"])
+    window = int(check.get("window", 8))
+    lines = text.splitlines()
+    hits = 0
+    for i, line in enumerate(lines):
+        if not trigger.search(line):
+            continue
+        if not any(unless.search(near) for near in lines[max(0, i - window):i + 1]):
+            hits += 1
+    return hits
+
+
+def count(path: Path, check: dict) -> int:
     if not path.is_file():
         return 0
     text = path.read_text(encoding="utf-8")
-    if multiline:
-        return len(re.findall(pattern, text))
-    expression = re.compile(pattern)
+    if "trigger" in check:
+        return unguarded(text, check)
+    if check.get("multiline", False):
+        return len(re.findall(check["pattern"], text))
+    expression = re.compile(check["pattern"])
     return sum(1 for line in text.splitlines() if expression.search(line))
 
 
@@ -43,7 +67,7 @@ def run() -> dict:
     for key, check in config["checks"].items():
         hits = {}
         for path in targets(config, check):
-            n = count(path, check["pattern"], check.get("multiline", False))
+            n = count(path, check)
             if n:
                 hits[path.relative_to(ROOT).as_posix()] = n
         found[key] = hits

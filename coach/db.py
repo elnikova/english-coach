@@ -157,6 +157,10 @@ def init() -> None:
         if not conn.execute("SELECT 1 FROM categories LIMIT 1").fetchone():
             conn.executemany("INSERT INTO categories (name, position) VALUES (?,?)",
                              [(name, i) for i, name in enumerate(DEFAULT_CATEGORIES)])
+        # Repair memberships left behind by older versions, so the counts in the
+        # collection list match what is really in them.
+        conn.execute("DELETE FROM word_collections WHERE word_id NOT IN (SELECT id FROM words)"
+                     " OR collection_id NOT IN (SELECT id FROM collections)")
 
 
 # ---------- Trash: every deletion can be undone ----------
@@ -174,43 +178,99 @@ def _to_trash(kind: str, payload: dict) -> str:
     return token
 
 
-def _reinsert(table: str, row: dict) -> None:
-    """Put a row back together with its id. The column names come from the row
-    itself, read from this same table, so nothing user-supplied reaches the SQL."""
+class RestoreConflict(Exception):
+    """Something with the same name is back, so the old copy cannot return.
+
+    Undo must never be the thing that deletes your work: if a card, category or
+    collection with that name exists again, bringing the old one back would
+    overwrite the new one, so the restore stops and says so.
+    """
+
+
+def _reinsert(table: str, row: dict) -> int:
+    """Put a row back and return the id it ended up with.
+
+    Plain INSERT, never INSERT OR REPLACE: on a unique clash REPLACE deletes
+    whatever now sits in that place. If the id itself has been taken since the
+    deletion, the row comes back under a new one. The column names come from
+    the row, read from this same table, so nothing user-supplied reaches the SQL.
+    """
+    row = dict(row)
+    if row.get("id") is not None and query(f"SELECT 1 FROM {table} WHERE id = ?", (row["id"],)):
+        row.pop("id")
     columns = ", ".join(row)
     marks = ", ".join("?" for _ in row)
-    execute(f"INSERT OR REPLACE INTO {table} ({columns}) VALUES ({marks})", tuple(row.values()))
+    return execute(f"INSERT INTO {table} ({columns}) VALUES ({marks})", tuple(row.values()))
+
+
+def _taken(table: str, name_column: str, name: str, own_id) -> dict | None:
+    """A different row of this table already using that name, if there is one."""
+    for row in query(f"SELECT id, {name_column} AS name FROM {table}"
+                     f" WHERE {name_column} = ? COLLATE NOCASE", (name,)):
+        if row["id"] != own_id:
+            return row
+    return None
 
 
 def restore(token: str) -> str | None:
-    """Restore something deleted. Returns what kind it was, or None."""
+    """Restore something deleted. Returns what kind it was, or None.
+
+    Raises RestoreConflict when the name is in use again.
+    """
     rows = query("SELECT kind, payload FROM trash WHERE token = ?", (token,))
     if not rows:
         return None
     kind, data = rows[0]["kind"], json.loads(rows[0]["payload"])
     if kind == "word":
-        _reinsert("words", data["row"])
+        row = data["row"]
+        if clash := _taken("words", "term", row["term"], row.get("id")):
+            raise RestoreConflict(
+                f"“{clash['name']}” is in your vocabulary again, so the deleted card"
+                " was left alone — delete the new one first if you want the old one back.")
+        word_id = _reinsert("words", row)
         for collection_id in data.get("collections", []):
-            execute("INSERT OR IGNORE INTO word_collections (word_id, collection_id) VALUES (?,?)",
-                    (data["row"]["id"], collection_id))
+            if query("SELECT 1 FROM collections WHERE id = ?", (collection_id,)):
+                execute("INSERT OR IGNORE INTO word_collections (word_id, collection_id)"
+                        " VALUES (?,?)", (word_id, collection_id))
     elif kind == "material":
         _reinsert("materials", data["row"])
     elif kind == "category":
-        _reinsert("categories", data["row"])
+        row = data["row"]
+        if clash := _taken("categories", "name", row["name"], row.get("id")):
+            raise RestoreConflict(f"Category “{clash['name']}” exists again.")
+        _reinsert("categories", row)
         for word_id in data.get("words", []):
-            execute("UPDATE words SET category = ? WHERE id = ?", (data["row"]["name"], word_id))
+            execute("UPDATE words SET category = ? WHERE id = ?", (row["name"], word_id))
     elif kind == "plan":
         for row in data.get("rows", []):
             _reinsert("agent_tasks", row)
     elif kind == "collection":
-        _reinsert("collections", data["row"])
+        row = data["row"]
+        if clash := _taken("collections", "name", row["name"], row.get("id")):
+            raise RestoreConflict(f"Collection “{clash['name']}” exists again.")
+        collection_id = _reinsert("collections", row)
         for word_id in data.get("words", []):
-            execute("INSERT OR IGNORE INTO word_collections (word_id, collection_id) VALUES (?,?)",
-                    (word_id, data["row"]["id"]))
+            if query("SELECT 1 FROM words WHERE id = ?", (word_id,)):
+                execute("INSERT OR IGNORE INTO word_collections (word_id, collection_id)"
+                        " VALUES (?,?)", (word_id, collection_id))
     else:
         return None
     execute("DELETE FROM trash WHERE token = ?", (token,))
     return kind
+
+
+def sweep_orphans() -> int:
+    """Drop collection memberships whose word or collection is gone.
+
+    They used to be left behind by a restore that overwrote a card, and a
+    stray row makes a collection claim more words than it holds.
+    """
+    where = ("WHERE word_id NOT IN (SELECT id FROM words)"
+             " OR collection_id NOT IN (SELECT id FROM collections)")
+    found = query(f"SELECT COUNT(*) AS n FROM word_collections {where}")[0]["n"]
+    if found:
+        execute(f"DELETE FROM word_collections {where}")
+    return found
 
 
 # ---------- The assistant's plan and memory ----------

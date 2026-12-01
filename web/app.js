@@ -141,18 +141,43 @@ $('undo-close').onclick = () => { clearTimeout(undoTimer); $('undo').hidden = tr
 /* Pronunciation. On phones the voice list arrives late, and speak() right
    after cancel() is often swallowed — so the voice is chosen separately and
    the previous phrase is cancelled only when it is really being spoken. */
-const canSpeak = 'speechSynthesis' in window;
+/* Some browsers — mostly the ones built into other apps — have the property
+   but nothing behind it. Asking for the voices there used to throw at load
+   time and took the whole file down with it, so the engine is picked up once,
+   defensively, and everything below goes through `synth`. */
+const synth = (() => {
+  try {
+    const engine = window.speechSynthesis;
+    return engine && typeof engine.speak === 'function' ? engine : null;
+  } catch (e) { return null; }
+})();
+const canSpeak = !!synth;
 if (canSpeak) {
-  speechSynthesis.getVoices();  // nudge the browser into loading the list
-  speechSynthesis.addEventListener('voiceschanged', () => {});
+  try {
+    synth.getVoices();  // nudge the browser into loading the list
+    synth.addEventListener('voiceschanged', () => {});
+  } catch (e) { /* the list arrives later, or never */ }
+}
+function safeVoices() {
+  try { return (canSpeak && synth.getVoices()) || []; } catch (e) { return []; }
 }
 function englishVoice() {
-  const voices = (canSpeak && speechSynthesis.getVoices()) || [];
+  const voices = safeVoices();
   const en = (code) => voices.find((v) => (v.lang || '').replace('_', '-').toLowerCase().startsWith(code));
   return en('en-gb') || en('en-us') || en('en') || null;
 }
 function speak(text, button) {
-  if (!canSpeak || !text) return;
+  if (!text) return;
+  if (!canSpeak) {
+    // Silence here looked like a broken button. Say what is wrong instead.
+    if (button) {
+      button.textContent = '⚠';
+      button.title = 'This browser cannot speak. Open the app in Chrome or Safari;'
+                   + ' in a browser inside another app speech is often missing.';
+      setTimeout(() => { button.textContent = '🔊'; }, 4000);
+    }
+    return;
+  }
   const say = () => {
     const phrase = new SpeechSynthesisUtterance(String(text));
     const voice = englishVoice();
@@ -170,11 +195,13 @@ function speak(text, button) {
                    + ' → Text-to-speech → install English. iPhone: Settings → Accessibility → Spoken Content.';
       setTimeout(() => { button.textContent = '🔊'; }, 4000);
     }, 1200);
-    speechSynthesis.resume();  // in case the engine is stuck on pause
-    speechSynthesis.speak(phrase);
+    try {
+      synth.resume();  // in case the engine is stuck on pause
+      synth.speak(phrase);
+    } catch (e) { if (button) button.classList.remove('on'); }
   };
-  if (speechSynthesis.speaking || speechSynthesis.pending) {
-    speechSynthesis.cancel();
+  if (synth.speaking || synth.pending) {
+    synth.cancel();
     setTimeout(say, 120);
   } else {
     say();
@@ -1660,7 +1687,7 @@ const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 let recognition = null, listening = false;
 function micStart() {
   if (chatBusy) return;
-  if ('speechSynthesis' in window) speechSynthesis.cancel();
+  if (canSpeak) try { synth.cancel(); } catch (e) {}
   recognition = new Recognition();
   recognition.lang = 'en-GB'; recognition.interimResults = true; recognition.continuous = false;
   const before = $('chat-input').value.trim();
@@ -1691,7 +1718,7 @@ if (Recognition) {
 try { $('chat-voice').checked = localStorage.getItem('voice') === '1'; } catch (e) {}
 $('chat-voice').addEventListener('change', (e) => {
   try { localStorage.setItem('voice', e.target.checked ? '1' : '0'); } catch (err) {}
-  if (!e.target.checked && 'speechSynthesis' in window) speechSynthesis.cancel();
+  if (!e.target.checked && canSpeak) try { synth.cancel(); } catch (e) {}
 });
 
 // ---------- Offline ----------
@@ -1713,16 +1740,63 @@ window.addEventListener('offline', showOffline);
 
 /* The service worker caches the page and the data so the app opens even when
    the laptop is off. It only works on https or localhost — on a phone that
-   means the Tailscale address. */
-if ('serviceWorker' in navigator) {
+   means the Tailscale https address, not the bare 100.x address.
+   Why it may not work is worth saying out loud rather than swallowing: on a
+   phone the address is usually plain http, and then the browser refuses to
+   register a worker at all — the app looks fine until the laptop goes off. */
+let swState = {ok: false, why: 'not started yet'};
+if (!window.isSecureContext) {
+  swState = {ok: false, why: 'the address is http — offline needs https or localhost'};
+} else if (!('serviceWorker' in navigator)) {
+  swState = {ok: false, why: 'this browser has no service workers (private mode?)'};
+} else {
   window.addEventListener('load', () => {
     // The server fills in the build stamp: after an interface change the worker's
     // address changes, the browser sees a new file and rebuilds the shell cache.
     const build = document.documentElement.dataset.build || 'dev';
     navigator.serviceWorker.register('/sw.js?v=' + encodeURIComponent(build))
-      .catch(() => { /* http, or private mode */ });
+      .then(() => { swState = {ok: true, why: 'the page and the deck are cached'}; })
+      .catch((err) => { swState = {ok: false, why: errorText(err)}; });
   });
 }
+
+/* Device check. On a phone there is no console to look into, so the few
+   things that silently differ between devices are shown on request. */
+async function drawDiagnostics() {
+  const box = $('diag');
+  const voices = safeVoices();
+  const english = voices.filter((v) => (v.lang || '').toLowerCase().startsWith('en'));
+  let cached = 0;
+  try {
+    for (const name of await caches.keys()) {
+      cached += (await (await caches.open(name)).keys()).length;
+    }
+  } catch (e) { cached = -1; }
+  const lines = [
+    ['Address', location.protocol.replace(':', '') + (window.isSecureContext ? ' (secure)' : ' (not secure)')],
+    ['Works offline', swState.ok ? 'yes' : 'no — ' + swState.why],
+    ['Pages kept', cached < 0 ? 'cannot tell' : String(cached)],
+    ['Speaking', !canSpeak ? 'this browser cannot speak'
+                : english.length ? english.length + ' English voice(s)'
+                : voices.length ? 'voices, but none English — install one in the system settings'
+                : 'no voices installed'],
+    ['Microphone', !window.isSecureContext ? 'off — needs https'
+                 : ('mediaDevices' in navigator) ? 'available' : 'not in this browser'],
+    ['Network', navigator.onLine ? 'online' : 'offline'],
+  ];
+  box.textContent = '';
+  for (const [name, value] of lines) {
+    box.appendChild(h('div', {class: 'diag-row'},
+      h('span', {class: 'muted'}, name), h('span', {}, value)));
+  }
+}
+$('diag-toggle').onclick = async () => {
+  const box = $('diag');
+  const open = box.hidden;
+  $('diag-toggle').setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open) await drawDiagnostics();
+  box.hidden = !open;
+};
 
 // ---------- Start ----------
 // The address wins over browser storage: a link has to open what it names,

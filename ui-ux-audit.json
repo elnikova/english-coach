@@ -62,6 +62,14 @@
       "pattern": "h\\('button',\\s*\\{(?=(?:[^}]){0,400}\\btitle:)(?!(?:[^}]){0,400}aria-label)",
       "fix": "Anything that lives only in title is out of reach on a phone — there is no hover there — and screen readers do not read title either. If it is a label, use aria-label; if it is content (a translation, an explanation), show it in the markup",
       "multiline": true
+    },
+    "requestWithoutCatch": {
+      "trigger": "await api\\(",
+      "unless": "try\\s*\\{",
+      "window": 8,
+      "behave": "passive.error / every request can fail, and the person has to be told",
+      "fix": "A request with no try/catch above it: when it fails the button does nothing and says nothing. Catch it and show the error, or put the state back.",
+      "skip": []
     }
   }
 }

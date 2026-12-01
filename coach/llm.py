@@ -5,6 +5,7 @@ import json
 import os
 import re
 import time
+import traceback
 
 DEFAULT_MODELS = {"gemini": "gemini-2.5-flash", "anthropic": "claude-haiku-5-5"}
 
@@ -362,4 +363,8 @@ def _friendly(error: Exception) -> str:
                 " Run python models.py to see the available models.")
     if "deadline" in low or "timeout" in low or "connection" in low:
         return "No connection to the service. Check your internet and try again."
-    return text
+    # Anything unrecognised stays in the terminal. The SDK's own text can carry
+    # a request URL or a local path, and the browser is not the place for that.
+    print("\n--- Model error ---")
+    traceback.print_exception(type(error), error, error.__traceback__)
+    return "The model could not answer. The details are in the terminal where the app runs."

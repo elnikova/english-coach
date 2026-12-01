@@ -6,7 +6,9 @@ import copy
 from .db import DEFAULT_CATEGORIES, category_names
 from .llm import LlmError, generate_json
 
-LEVELS = ["A1", "A2", "B1", "B2", "C1"]
+# The one list of levels in the app. The assistant used to keep a longer one
+# of its own, so a card could end up at a level the interface could not show.
+LEVELS = ["A1", "A2", "B1", "B2", "C1", "C2"]
 IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
 MAX_TEXT = 16_000
 

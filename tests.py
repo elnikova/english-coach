@@ -208,6 +208,32 @@ def test_undo():
     check("the category was restored", db.restore(token) == "category")
     check("the word returned to its own category", db.get_word(word_id)["category"] == "Undo cat")
 
+    # Undo must never delete something newer to make room for the old copy
+    first_id = db.add_word(card("hotfix", translation_uk="the first card"))
+    db.execute("UPDATE words SET note = ? WHERE id = ?", ("written before the deletion", first_id))
+    token = db.delete_word(first_id)
+    db.add_word(card("hotfix", translation_uk="and another one"))
+    third = db.find_word("hotfix")
+    try:
+        db.restore(token)
+        check("Undo refuses when the word is back", False, "it restored anyway")
+    except db.RestoreConflict as clash:
+        check("Undo refuses when the word is back", True)
+        check("and says which card is in the way", "hotfix" in str(clash), str(clash))
+    check("the newer card is untouched", db.get_word(third["id"])["translation"] == "and another one")
+    check("the key still works later", bool(db.query(
+        "SELECT 1 FROM trash WHERE token = ?", (token,))))
+    db.delete_word(third["id"])
+    check("once the way is clear the old card comes back", db.restore(token) == "word")
+    check("with its own note", db.find_word("hotfix")["note"] == "written before the deletion")
+
+    # A restore never leaves a membership pointing at nothing
+    check("no orphan memberships", db.sweep_orphans() == 0)
+    db.execute("INSERT OR IGNORE INTO word_collections (word_id, collection_id) VALUES (?,?)",
+               (999999, 999999))
+    check("a stray membership is swept up", db.sweep_orphans() == 1)
+    db.delete_word(db.find_word("hotfix")["id"])   # leave the name free for later tests
+
     # A lesson
     material_id = db.add_material("Undo lesson", "text", "x", "", {"level": "B1", "words": []})
     token = db.delete_material(material_id)
@@ -623,6 +649,113 @@ def test_auth():
     importlib.reload(web)
 
 
+def test_one_list_of_levels():
+    print("\nLevels, indexes and error texts")
+    from coach import tools as toolkit
+    from coach.tutor import LEVELS
+    check("the assistant and the app share one list", toolkit.LEVELS is LEVELS)
+    check("C2 is in it", "C2" in LEVELS, str(LEVELS))
+
+    toolkit.db = db
+    workspace = toolkit.Workspace(); workspace.writes_allowed = True
+    by_name = {t.__name__: t for t in toolkit.build_tools(workspace)}
+    word_id = db.add_word(card("notwithstanding", translation_uk="попри"))
+    check("the assistant can set C2", by_name["set_level"]("notwithstanding", "C2")["ok"])
+    import web
+    check("and the app accepts the same level afterwards",
+          web.word_update(word_id, {"level": "C2"})["word"]["level"] == "C2")
+    check("a level nobody uses is still refused",
+          by_name["set_level"]("notwithstanding", "D9")["ok"] is False)
+    db.delete_word(word_id)
+
+    # Indexes that are not numbers used to end in a 500
+    material_id = db.add_material("Index test", "text", "", "",
+                                  {"items": [{"term": "alpha"}, {"term": "beta"}],
+                                   "sections": [], "exercises": []})
+    out = web.material_add_words({"material_id": material_id, "indexes": ["0", None, 1, 99, True]})
+    check("only whole numbers in range are used", out["added"] == 1, str(out))
+    try:
+        web.material_add_words({"material_id": material_id, "indexes": "0"})
+        check("a non-list gives a clear error", False, "nothing was raised")
+    except web.ApiError as error:
+        check("a non-list gives a clear error", error.status == 400, str(error))
+    db.delete_word(db.find_word("beta")["id"])
+    db.delete_material(material_id)
+
+    # An unrecognised model error must not carry its own text to the browser
+    from coach import llm
+    message = llm._friendly(RuntimeError("file \"C:/Users/secret/app.py\", line 12: boom"))
+    check("the raw error text stays in the terminal", "C:/Users" not in message, message)
+    check("and the person is told where to look", "terminal" in message.lower(), message)
+    check("a known error still speaks plainly",
+          "limit" in llm._friendly(RuntimeError("429 RESOURCE_EXHAUSTED")).lower())
+
+
+def test_other_sites():
+    """A page on another address must not be able to change anything here."""
+    print("\nRequests from other pages")
+    import importlib
+    from http.server import ThreadingHTTPServer
+    os.environ["COACH_OPEN"] = "0"
+    import web
+    web = importlib.reload(web)
+    web.db = db
+    server = ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    host = f"127.0.0.1:{port}"
+
+    def send(method, path, headers=None, body=b"{}"):
+        conn = http.client.HTTPConnection("127.0.0.1", port)
+        head = {"Content-Type": "application/json", **(headers or {})}
+        conn.request(method, path, body=body, headers=head)
+        response = conn.getresponse()
+        text = response.read()
+        conn.close()
+        return response.status, text
+
+    # The real page: same origin, and the browser says so
+    code, _ = send("POST", "/api/assistant/confirm",
+                   {"Origin": f"http://{host}", "Sec-Fetch-Site": "same-origin"})
+    check("the app's own page may write", code == 200, str(code))
+
+    # Another local site — another port is another origin, however close it looks
+    code, text = send("POST", "/api/assistant/confirm", {"Origin": "http://127.0.0.1:9999"})
+    check("a page on another port is refused", code == 403, f"{code} {text[:60]}")
+    code, _ = send("POST", "/api/assistant/confirm",
+                   {"Origin": f"http://{host}", "Sec-Fetch-Site": "cross-site"})
+    check("a cross-site request is refused even with our own Origin", code == 403, str(code))
+    code, _ = send("DELETE", "/api/words/999999", {"Origin": "http://evil.example"})
+    check("deleting from another site is refused", code == 403, str(code))
+
+    # Tools without a browser keep working: there is no other site involved
+    code, _ = send("POST", "/api/assistant/confirm")
+    check("curl and scripts still work", code == 200, str(code))
+
+    # A name nobody expects: how a website gets the browser to talk to this app
+    code, _ = send("GET", "/api/stats", {"Host": "coach.evil.example"}, body=b"")
+    check("an unexpected address is refused", code == 403, str(code))
+    code, _ = send("GET", "/api/stats", {"Host": "laptop.tail1234.ts.net"}, body=b"")
+    check("a Tailscale address is fine", code == 200, str(code))
+    code, _ = send("GET", "/api/stats", {"Host": "localhost:8000"}, body=b"")
+    check("localhost is fine", code == 200, str(code))
+
+    os.environ["COACH_HOSTS"] = "my-pc.home"
+    web = importlib.reload(web)
+    web.db = db
+    server2 = ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)
+    port2 = server2.server_address[1]
+    threading.Thread(target=server2.serve_forever, daemon=True).start()
+    conn = http.client.HTTPConnection("127.0.0.1", port2)
+    conn.request("GET", "/api/stats", headers={"Host": "my-pc.home"})
+    check("a name added in .env is accepted", conn.getresponse().status == 200)
+    conn.close()
+    server2.shutdown()
+    del os.environ["COACH_HOSTS"]
+    server.shutdown()
+    importlib.reload(web)
+
+
 def main():
     print(f"Temporary database: {SANDBOX}")
     try:
@@ -638,7 +771,9 @@ def main():
         test_backup_export()
         test_quiz()
         test_api()
+        test_one_list_of_levels()
         test_auth()
+        test_other_sites()
     finally:
         shutil.rmtree(SANDBOX, ignore_errors=True)
     print(f"\nPassed {passed}, failed {failed}")

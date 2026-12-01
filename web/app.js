@@ -21,13 +21,33 @@ function pending() {
   try { return JSON.parse(localStorage.getItem(QUEUE_KEY) || '[]'); } catch (e) { return []; }
 }
 function savePending(list) {
-  try { localStorage.setItem(QUEUE_KEY, JSON.stringify(list)); } catch (e) { /* private mode */ }
+  // Returns false when the browser refused to keep it — private mode, or a body
+  // too large for the storage quota. The caller has to say so: pretending a
+  // change is safe when it was dropped is worse than an error.
+  try { localStorage.setItem(QUEUE_KEY, JSON.stringify(list)); return true; }
+  catch (e) { return false; }
+}
+/* What may wait in the queue. Only small decisions about one card: they mean
+   the same thing whenever they arrive, and they cost nothing to repeat.
+   Everything else is deliberately left out — a lesson or a new card needs the
+   model, and a task for the assistant must never run hours later with nobody
+   watching the answer. */
+const QUEUEABLE = [
+  /^\/api\/review\/\d+$/,                       // learned, later, bring back
+  /^\/api\/words\/\d+$/,                        // level, category, star, note, rename
+  /^\/api\/words\/\d+\/collections$/,
+  /^\/api\/materials\/\d+$/,                    // lesson notes and level
+];
+function canQueue(path, method) {
+  const clean = String(path).split('?')[0];
+  return method !== 'DELETE' && QUEUEABLE.some((shape) => shape.test(clean));
 }
 function queueChange(path, options) {
   const list = pending();
   list.push({path, method: options.method || 'POST', body: options.body || null});
-  savePending(list);
+  const kept = savePending(list);
   showOffline();
+  return kept;
 }
 async function flushPending() {
   const list = pending();
@@ -69,7 +89,15 @@ async function api(path, options = {}) {
   } catch (error) {
     // The service worker handles reads offline; only changes reach this point
     if (method === 'GET') throw new Error('No connection to the app');
-    queueChange(path, {method, body: options.body});
+    if (!canQueue(path, method)) {
+      // Nothing is pretended here: this one needs the laptop, so it waits for you
+      throw new Error('This needs the app on your computer, so it has to wait'
+                      + ' until it is reachable again');
+    }
+    if (!queueChange(path, {method, body: options.body})) {
+      throw new Error('There is no room left in this browser to hold the change —'
+                      + ' nothing was saved');
+    }
     return {ok: true, queued: true};
   }
   if (method === 'GET') {
@@ -87,8 +115,15 @@ async function api(path, options = {}) {
 /* The error message. What the server sends describes what happened; a person
    also needs a way forward, so one is added according to the kind of error. */
 const WAY_OUT = [
-  [/offline|failed to fetch|networkerror|load failed/i,
-   'The computer with the app is not reachable. Your changes are saved here and will go through by themselves.'],
+  [/needs the app on your computer/i,
+   'Nothing was lost — try again once the laptop is reachable.'],
+  [/no room left in this browser/i,
+   'Close some tabs or reload the page, then try again.'],
+  [/nothing saved for offline yet|no connection to the app/i,
+   'Open this page once while the laptop is on, and it will work offline afterwards.'],
+  [/failed to fetch|networkerror|load failed/i,
+   'The computer with the app is not reachable. Small changes to a card are saved here'
+   + ' and will go through by themselves.'],
   [/quota|rate limit|429|resource_exhausted/i,
    'The free Gemini limit is used up for now. Try again in a few minutes.'],
   [/look at the terminal|something went wrong/i,
@@ -138,6 +173,18 @@ function showUndo(text, token, after) {
   };
 }
 $('undo-close').onclick = () => { clearTimeout(undoTimer); $('undo').hidden = true; };
+
+/* A newer version is on the laptop. The page on screen was served from the
+   cache, so it is the previous one; saying so is better than leaving a change
+   invisible until the second reload. */
+function offerReload() {
+  const box = $('undo'), go = $('undo-go');
+  clearTimeout(undoTimer);                       // this one waits, it does not time out
+  $('undo-text').textContent = 'A newer version of the app is ready.';
+  go.hidden = false; go.disabled = false; go.textContent = 'Reload';
+  go.onclick = () => location.reload();
+  box.hidden = false;
+}
 /* Pronunciation. On phones the voice list arrives late, and speak() right
    after cancel() is often swallowed — so the voice is chosen separately and
    the previous phrase is cancelled only when it is really being spoken. */
@@ -444,9 +491,18 @@ $('material-form').addEventListener('submit', async (e) => {
     const body = {text};
     body.files = await Promise.all(picked.map(async (f) => ({name: f.name, type: f.type, data: await fileToBase64(f)})));
     const res = await api('/api/materials', {body});
-    e.target.reset(); picked = []; renderPicked(); refreshStats();
-    // A new lesson gets its own address, so it can be linked to
-    if (res.kind === 'words') showWordsResult(res); else openView('materials', res.material.id);
+    // The form is cleared only once there is something to show for it. Emptying
+    // it first meant a failed upload took the typed text with it.
+    if (res.kind === 'words') {
+      e.target.reset(); picked = []; renderPicked(); refreshStats();
+      showWordsResult(res);
+    } else if (res.material && res.material.id) {
+      e.target.reset(); picked = []; renderPicked(); refreshStats();
+      openView('materials', res.material.id);   // a lesson gets its own address
+    } else {
+      throw new Error('The app answered, but the lesson is not in the answer —'
+                      + ' your text is still here, try again');
+    }
   } catch (err) { showError($('m-error'), err); }
   finally { $('m-submit').disabled = false; $('m-status').textContent = ''; }
 });
@@ -531,7 +587,8 @@ let allMaterials = [], materialLevel = '';
 const lessonLevel = (m) => m.lesson.level || '';
 const lessonKind = (m) => ((m.lesson.sections || []).length ? 'grammar' : 'vocabulary');
 const LEVEL_NAMES = {A1: 'Beginner', A2: 'Elementary', B1: 'Intermediate',
-                     B2: 'Upper-intermediate', C1: 'Advanced', '': 'Level not set'};
+                     B2: 'Upper-intermediate', C1: 'Advanced', C2: 'Proficient',
+                     '': 'Level not set'};
 const KINDS = [['grammar', 'Grammar'], ['vocabulary', 'Vocabulary']];
 function lessonRow(m) {
   return h('div', {class: 'card row', style: 'justify-content:space-between'},
@@ -679,8 +736,7 @@ function showLesson(m) {
     button.disabled = true;
     try {
       const r = await api('/api/words/from-material', {body: {material_id: m.id, indexes}});
-      status.textContent = `Added: ${r.added}` + (r.skipped ? `, already there: ${r.skipped}` : '') +
-        ((r.related || []).length ? `, plus ${r.related.length} related` : '');
+      status.textContent = `Added: ${r.added}` + (r.skipped ? `, already there: ${r.skipped}` : '');
       if (indexes) button.textContent = 'Added'; else button.disabled = false;
       refreshStats();
     } catch (err) { status.textContent = errorText(err); button.disabled = false; }
@@ -695,7 +751,15 @@ function showLesson(m) {
       h('h2', null, m.title),
       h('div', {class: 'row'},
         h('select', {class: 'no-print', 'aria-label': 'Lesson level', title: 'Lesson level', onchange: async (e) => {
-          lesson.level = e.target.value; await api('/api/materials/' + m.id, {body: {level: e.target.value}});
+          const wanted = e.target.value, had = lesson.level;
+          try {
+            await api('/api/materials/' + m.id, {body: {level: wanted}});
+            lesson.level = wanted;
+          } catch (err) {
+            // Put the box back to what is really stored, and say what happened
+            e.target.value = had || '';
+            status.textContent = errorText(err);
+          }
         }}, !lesson.level && h('option', {value: '', selected: true}, 'No level'),
           meta.levels.map((l) => h('option', {value: l, selected: l === lesson.level}, l))),
         h('span', {class: 'chip'}, sections.length ? 'Grammar' : 'Vocabulary'),
@@ -733,11 +797,14 @@ function showLesson(m) {
                 rel.part_of_speech && h('span', {class: 'pos'}, rel.part_of_speech))))) : null),
         examplesList(item.examples)))),
     h('div', {class: 'no-print', style: 'margin-top:24px'},
-      h('button', {class: 'btn danger', type: 'button', onclick: async () => {
-        const res = await api('/api/materials/' + m.id, {method: 'DELETE'});
-        refreshStats(); openView('materials');   // the address must not point at a deleted lesson
-        showUndo(`Lesson “${m.title}” deleted. Words you had added stay in your vocabulary.`,
-          res.undo, () => { refreshStats(); openView('materials', m.id); });
+      h('button', {class: 'btn danger', type: 'button', onclick: async (e) => {
+        e.target.disabled = true;
+        try {
+          const res = await api('/api/materials/' + m.id, {method: 'DELETE'});
+          refreshStats(); openView('materials');   // the address must not point at a deleted lesson
+          showUndo(`Lesson “${m.title}” deleted. Words you had added stay in your vocabulary.`,
+            res.undo, () => { refreshStats(); openView('materials', m.id); });
+        } catch (err) { e.target.disabled = false; status.textContent = errorText(err); }
       }}, 'Delete lesson')),
   ];
   box.replaceChildren(...parts.filter((node) => node != null));
@@ -962,10 +1029,16 @@ function termEditor(w) {
 function wordCard(w) {
   const pick = (values, current, field) => h('select', {'aria-label': field === 'level' ? 'Level' : 'Category',
     onchange: async (e) => {
-      w[field] = e.target.value;
-      await api('/api/words/' + w.id, {body: {[field]: e.target.value}});
-      // The list is not redrawn: the select already shows the new value and
-      // the card should stay open where it is.
+      const wanted = e.target.value, had = w[field];
+      try {
+        await api('/api/words/' + w.id, {body: {[field]: wanted}});
+        w[field] = wanted;
+        // The list is not redrawn: the select already shows the new value and
+        // the card should stay open where it is.
+      } catch (err) {
+        e.target.value = had;      // the card must not show what was not saved
+        showError($('w-error'), err);
+      }
     }}, values.map((v) => h('option', {value: v, selected: v === current}, v)));
   const partial = !(w.examples || []).length;
   const learnedToggle = h('button', {class: w.learned ? 'btn sm' : 'btn link sm', type: 'button',
@@ -1005,10 +1078,13 @@ function wordCard(w) {
         h('div', {class: 'row', style: 'margin-top:16px'},
           pick(meta.categories, w.category, 'category'), pick(meta.levels, w.level, 'level'),
           learnedToggle,
-          h('button', {class: 'btn danger sm', type: 'button', onclick: async () => {
-            const res = await api('/api/words/' + w.id, {method: 'DELETE'});
-            loaders.words();
-            showUndo(`“${w.term}” deleted.`, res.undo, () => loaders.words());
+          h('button', {class: 'btn danger sm', type: 'button', onclick: async (e) => {
+            e.target.disabled = true;
+            try {
+              const res = await api('/api/words/' + w.id, {method: 'DELETE'});
+              loaders.words();
+              showUndo(`“${w.term}” deleted.`, res.undo, () => loaders.words());
+            } catch (err) { e.target.disabled = false; showError($('w-error'), err); }
           }}, 'Delete card')),
         collectionsBlock(w)),
       h('div', {class: 'ex'}, h('span', {class: 'label'}, 'Examples'), exampleBox(w))));
@@ -1538,14 +1614,16 @@ loaders.review = async () => {
     // Learned: the card leaves the reviews but stays in the vocabulary.
     const learned = async () => {
       reviewActions = null;
-      await api('/api/review/' + w.id, {body: {learned: true}});
+      try { await api('/api/review/' + w.id, {body: {learned: true}}); }
+      catch (err) { return showError($('rv-postponed-text'), err); }
       cards.splice(index, 1); done++;
       show();
     };
     // In the Learned deck it is the other way round: the word goes back to study.
     const relearn = async () => {
       reviewActions = null;
-      await api('/api/words/' + w.id, {body: {learned: false}});
+      try { await api('/api/words/' + w.id, {body: {learned: false}}); }
+      catch (err) { return showError($('rv-postponed-text'), err); }
       cards.splice(index, 1); done++;
       show();
     };
@@ -1765,6 +1843,12 @@ if (!window.isSecureContext) {
 } else if (!('serviceWorker' in navigator)) {
   swState = {ok: false, why: 'this browser has no service workers (private mode?)'};
 } else {
+  // The listener goes on before anything is registered: the worker may notice a
+  // newer build while this page is still starting up, and a message sent before
+  // we are listening is simply lost.
+  navigator.serviceWorker.addEventListener('message', (event) => {
+    if (event.data && event.data.type === 'new-build') offerReload();
+  });
   window.addEventListener('load', () => {
     // The server fills in the build stamp: after an interface change the worker's
     // address changes, the browser sees a new file and rebuilds the shell cache.

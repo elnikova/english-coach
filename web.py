@@ -26,6 +26,7 @@ from coach import db  # noqa: E402
 from coach.agent import EnglishCoach  # noqa: E402
 from coach.assistant import Assistant  # noqa: E402
 from coach.filler import filler  # noqa: E402
+from coach import deck  # noqa: E402
 from coach.quiz import build_quiz  # noqa: E402
 from coach.tutor import LEVELS, build_card, build_lesson, categories, detect_kind  # noqa: E402
 
@@ -580,6 +581,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._static(path)
         if path == "/api/assistant/state":
             return self._api(assistant_state)
+        if path == "/api/deck":
+            # One file with the cards inside it, for a phone with no server
+            scope = params.get("collection") or ""
+            size = params.get("size") or ""
+            limit = int(size) if size.isdigit() and int(size) > 0 else None
+            full = params.get("complete") == "1"
+            name = "English Coach"
+            if scope.isdigit():
+                for collection in db.list_collections():
+                    if collection["id"] == int(scope):
+                        name = collection["name"]
+                words = db.due_words(int(scope), limit, full)
+            elif scope == "favorites":
+                name, words = "Favourites", db.favorite_words()
+            else:
+                # Everything still in study: the point is to have plenty on the phone
+                words = db.study_words(limit, full)
+            stamp = date.today().isoformat()
+            return self._send(200, deck.render(words, f"{name} — {len(words)} cards"),
+                              "text/html; charset=utf-8",
+                              {**NO_CACHE,
+                               "Content-Disposition":
+                                   f'attachment; filename="english-coach-{stamp}.html"'})
+
         if path == "/api/export":
             return self._export()
         self._api(lambda: self._get(path, params))

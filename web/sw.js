@@ -67,9 +67,13 @@ async function shellFirst(request, key) {
       await cache.put(key, response.clone());
       if (key === '/') await announceNewBuild(response.clone());
     }
-    return response;
+    // A gateway's error page is not the app: never hand it over as one
+    return response.status >= 500 ? null : response;
   }).catch(() => null);
-  return cached || (await fresh) || new Response('Offline', {status: 503});
+  return cached || (await fresh)
+      || new Response('The app is not running on the computer right now.',
+                      {status: 503, statusText: 'App not running',
+                       headers: {'Content-Type': 'text/plain; charset=utf-8'}});
 }
 
 /* The server stamps the page with the date of the newest interface file. If the
@@ -96,11 +100,17 @@ async function fromCache(response) {
   });
 }
 
-/* Data: network first, because it changes; with no network, the last snapshot. */
+/* Data: network first, because it changes; with no network, the last snapshot.
+   "No network" is not only a broken connection. When the app is reached through
+   something that proxies to it — Tailscale Serve, say — a computer that is on
+   with the app not running answers 502 instead of failing, and a page that
+   passes that through shows "Bad Gateway" while a perfectly good snapshot sits
+   in the cache. Anything from 500 up means the app is not really there. */
 async function dataFirst(request, url) {
   const cache = await caches.open(DATA);
   try {
     const response = await fetch(request);
+    if (response.status >= 500) throw new Error('the app answered ' + response.status);
     if (response.ok && DATA_PATHS.includes(url.pathname)) {
       cache.put(url.pathname, response.clone());
     }

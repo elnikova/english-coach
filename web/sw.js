@@ -19,10 +19,25 @@ const SHELL_PATHS = ['/', '/app.css', '/app.js', '/manifest.json'];
 const DATA_PATHS = ['/api/stats', '/api/words', '/api/collections',
                     '/api/materials', '/api/categories'];
 
+/* Take a snapshot of the data now, rather than hoping the right tab gets
+   opened before the laptop goes off. The review deck is built from the saved
+   vocabulary, so without /api/words there is no deck — and finding that out
+   with the laptop already off is too late. Failures are tolerated one by one:
+   a missing snapshot must never stop the worker from installing, or the app
+   would not open offline at all. */
+async function saveSnapshot() {
+  const cache = await caches.open(DATA);
+  await Promise.allSettled(DATA_PATHS.map(async (path) => {
+    const response = await fetch(path, {credentials: 'same-origin'});
+    if (response.ok) await cache.put(path, response.clone());
+  }));
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
     const cache = await caches.open(SHELL);
     await cache.addAll(SHELL_PATHS);
+    await saveSnapshot();
     self.skipWaiting();
   })());
 });
@@ -34,6 +49,7 @@ self.addEventListener('activate', (event) => {
       if (name !== DATA && !name.startsWith(VERSION)) await caches.delete(name);
     }
     await self.clients.claim();
+    await saveSnapshot();        // a new build starts from fresh cards
   })());
 });
 
@@ -104,8 +120,10 @@ async function dataFirst(request, url) {
 async function reviewFromCache(url, cache) {
   const snapshot = await cache.match('/api/words');
   if (!snapshot) {
-    return new Response(JSON.stringify({error: 'offline'}),
-      {status: 503, headers: {'Content-Type': 'application/json'}});
+    return new Response(JSON.stringify(
+      {error: 'The cards have not been saved on this device yet'}),
+      {status: 503, statusText: 'No snapshot',
+       headers: {'Content-Type': 'application/json'}});
   }
   const {words} = await snapshot.json();
   const scope = url.searchParams.get('collection') || '';

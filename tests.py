@@ -733,6 +733,36 @@ def test_import():
     db.delete_word(db.find_word("already here")["id"])
 
 
+def test_offline_deck():
+    """One file with the cards in it, for a phone with no server."""
+    print("\nThe take-away deck")
+    from coach import deck
+    words = [{"term": "handover", "transcription": "/ˈhændəʊvə/", "part_of_speech": "noun",
+              "translation": "передача справ", "definition": "passing work to someone else",
+              "examples": [{"en": "a clean handover", "uk": "чиста передача"}],
+              "family": [{"term": "hand over", "part_of_speech": "verb",
+                          "translation_uk": "передавати"}],
+              "synonyms": ["transfer"]}]
+    page = deck.render(words, "Test deck").decode("utf-8")
+    check("the cards are inside the file", "handover" in page and "передача справ" in page)
+    check("so are the examples", "a clean handover" in page)
+    check("related words are words, not objects", "[object Object]" not in page
+          and "hand over" in page, "")
+    check("a plain string synonym survives too", "transfer" in page)
+    check("nothing is fetched from anywhere", "http://" not in page and "https://" not in page)
+    check("it is one file", "<script" in page and "src=" not in page)
+
+    # A term with markup in it must not break out of the data block
+    nasty = deck.render([{"term": "</script><script>alert(1)</script>",
+                          "translation": "x", "examples": []}]).decode("utf-8")
+    check("markup in a card cannot end the script block",
+          "</script><script>alert(1)" not in nasty, "")
+    check("and the text is still carried", "alert(1)" in nasty)
+
+    import web
+    check("an empty vocabulary still makes a page", b"<html" in deck.render([]))
+
+
 def test_filler():
     """The background job that fills out short cards, with the model stubbed."""
     print("\nFilling out short cards")
@@ -916,6 +946,7 @@ def main():
         test_quiz()
         test_api()
         test_session_deck()
+        test_offline_deck()
         test_filler()
         test_import()
         test_one_list_of_levels()

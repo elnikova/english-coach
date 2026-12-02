@@ -88,7 +88,10 @@ async function api(path, options = {}) {
     });
   } catch (error) {
     // The service worker handles reads offline; only changes reach this point
-    if (method === 'GET') throw new Error('No connection to the app');
+    if (method === 'GET') {
+      staleData = true; showOffline();        // say it on screen, not only here
+      throw new Error('No connection to the app');
+    }
     if (!canQueue(path, method)) {
       // Nothing is pretended here: this one needs the laptop, so it waits for you
       throw new Error('This needs the app on your computer, so it has to wait'
@@ -107,8 +110,11 @@ async function api(path, options = {}) {
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 503) { staleData = true; showOffline(); }
     if (res.status === 503 && data.error === 'offline') throw new Error('Nothing saved for offline yet');
-    throw new Error(data.error || res.statusText);
+    // A blank message is the worst kind: it says something broke and nothing else
+    throw new Error(data.error || res.statusText
+                    || `The app answered with ${res.status} and no explanation`);
   }
   return data;
 }
@@ -119,8 +125,8 @@ const WAY_OUT = [
    'Nothing was lost — try again once the laptop is reachable.'],
   [/no room left in this browser/i,
    'Close some tabs or reload the page, then try again.'],
-  [/nothing saved for offline yet|no connection to the app/i,
-   'Open this page once while the laptop is on, and it will work offline afterwards.'],
+  [/not been saved on this device|nothing saved for offline yet|no connection to the app/i,
+   'Open the app once while the computer is on — the cards are saved then, and stay.'],
   [/failed to fetch|networkerror|load failed/i,
    'The computer with the app is not reachable. Small changes to a card are saved here'
    + ' and will go through by themselves.'],
@@ -1486,6 +1492,14 @@ $('rv-level').addEventListener('change', (e) => {
   reviewLevel = e.target.value;
   loaders.review();
 });
+/* The download link carries the same deck the screen is showing. Built fresh
+   each time the filters change, so what is saved is what was chosen. */
+function updateOfflineLink() {
+  const query = new URLSearchParams();
+  if (reviewCollection) query.set('collection', reviewCollection);
+  if (reviewFull) query.set('complete', '1');
+  $('rv-offline').href = '/api/deck' + (query.toString() ? '?' + query : '');
+}
 $('rv-size').addEventListener('change', (e) => {
   reviewSize = e.target.value;
   try { localStorage.setItem('reviewSize', reviewSize); } catch (err) {}
@@ -1632,6 +1646,7 @@ loaders.review = async () => {
   $('rv-size').replaceChildren(...SESSION_SIZES.map(([value, label]) =>
     h('option', {value, selected: value === reviewSize}, label)));
   $('rv-full').checked = reviewFull;
+  updateOfflineLink();
   $('rv-full-note').textContent = meta.incomplete
     ? `${meta.incomplete} have only a translation` : '';
   applyReviewPanel();   // the collapsed panel's summary has to show the fresh choice
@@ -1670,7 +1685,10 @@ loaders.review = async () => {
     cards = answer.words
       .filter((w) => !reviewPos || posGroup(w) === reviewPos)
       .filter((w) => !reviewLevel || w.level === reviewLevel);
-  } catch (err) { return stage.replaceChildren(h('div', {class: 'error'}, 'Error: ' + err.message)); }
+  } catch (err) {
+    reviewActions = null;
+    return stage.replaceChildren(h('div', {class: 'error'}, errorText(err)));
+  }
   const total = cards.length;
   $('rv-shuffle').onclick = () => {
     for (let i = cards.length - 1; i > 0; i--) {     // Fisher-Yates

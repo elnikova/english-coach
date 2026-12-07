@@ -306,6 +306,12 @@ def warmup_save(day: str, items: list[dict]) -> None:
             (day, json.dumps(items, ensure_ascii=False)))
 
 
+def warmup_set_items(day: str, items: list[dict]) -> None:
+    """Replace the exercises, keeping the answers — for repairing an old sheet."""
+    execute("UPDATE warmups SET items = ? WHERE day = ?",
+            (json.dumps(items, ensure_ascii=False), day))
+
+
 def warmup_answer(day: str, item_id: str, typed: str, right: bool,
                   shown: bool = False) -> dict:
     """Record one answer and give back everything answered so far."""

@@ -174,6 +174,37 @@ def _translation_items(words):
     return out
 
 
+_DRAWN_GAP = re.compile(r"_{2,}")
+
+
+def upgrade(items: list[dict]) -> list[dict] | None:
+    """Bring a sheet saved by an older build into the shape the page draws.
+
+    Sheets are kept for the whole day, so one started in the morning outlives
+    a change to this file. The older shape held a single `prompt` with the gap
+    drawn in underscores; the page now puts the box in the gap itself and needs
+    the two halves apart. Converting keeps the item ids, and with them the
+    answers already given. None means the sheet cannot be read and has to be
+    built again.
+    """
+    out, changed = [], False
+    for item in items:
+        if item.get("before") is not None and item.get("after") is not None:
+            out.append(item)
+            continue
+        prompt = str(item.get("prompt") or "")
+        # Most kinds drew the gap; the Ukrainian one never did — there the
+        # whole prompt is the clue and the answer went at the end.
+        halves = _DRAWN_GAP.split(prompt, 1) if _DRAWN_GAP.search(prompt) else [prompt, ""]
+        if not (halves[0].strip() or halves[1].strip()):
+            return None
+        item = {k: v for k, v in item.items() if k != "prompt"}
+        item["before"], item["after"] = halves[0].strip(), halves[1].strip()
+        out.append(item)
+        changed = True
+    return out if changed else items
+
+
 BUILDERS = {
     "preposition": _preposition_items,
     "verb": _verb_items,

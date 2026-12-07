@@ -858,6 +858,38 @@ def test_warmup():
     history = db.warmup_history()
     check("the history counts the right ones",
           history and history[0]["right"] == 1 and history[0]["answered"] == 3, str(history[:1]))
+
+    # A sheet kept from before the gap was split in two must still read
+    old = [{"id": "preposition-1", "kind": "preposition", "prompt": "do the washing ______",
+            "answers": ["up"], "hint": "мити посуд", "box": [], "word_id": 1,
+            "term": "do the washing up"},
+           {"id": "verb-2", "kind": "verb", "prompt": "______ rid of", "answers": ["get"],
+            "hint": "позбутися", "box": ["get"], "word_id": 2, "term": "get rid of"}]
+    fixed = drills.upgrade(old)
+    check("an old sheet is split around its drawn gap",
+          [(i["before"], i["after"]) for i in fixed]
+          == [("do the washing", ""), ("", "rid of")], str(fixed))
+    check("no underscores survive the repair",
+          all("_" not in i["before"] + i["after"] and "prompt" not in i for i in fixed))
+    check("the ids are untouched, so the answers still fit",
+          [i["id"] for i in fixed] == [i["id"] for i in old])
+    check("a sheet already in shape is left alone", drills.upgrade(sheet) is sheet)
+    check("a prompt that never drew a gap becomes the whole clue",
+          drills.upgrade([{"id": "translation-3", "kind": "translation", "prompt": "тим часом",
+                           "answers": ["meanwhile"], "word_id": 3, "term": "meanwhile"}])
+          [0]["before"] == "тим часом")
+    check("a sheet with nothing to read is rebuilt instead",
+          drills.upgrade([{"id": "x", "answers": ["up"]}]) is None)
+    check("and so is one whose gap is the whole line",
+          drills.upgrade([{"id": "x", "prompt": "______", "answers": ["up"]}]) is None)
+
+    db.warmup_save("2026-03-07", old)
+    db.warmup_answer("2026-03-07", "preposition-1", "up", True)
+    db.warmup_set_items("2026-03-07", drills.upgrade(db.warmup_get("2026-03-07")["items"]))
+    repaired = db.warmup_get("2026-03-07")
+    check("repairing a stored sheet keeps the morning's answers",
+          repaired["answers"].get("preposition-1", {}).get("right") is True
+          and repaired["items"][0]["before"] == "do the washing", str(repaired["items"][0]))
     check("and counts the looked-up ones apart", history[0]["shown"] == 1, str(history[:1]))
     check("words used lately are remembered",
           sheet[0]["word_id"] in db.warmup_recent_words())

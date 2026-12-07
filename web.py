@@ -436,6 +436,16 @@ def _warmup_today(fresh: bool = False) -> dict:
     """The sheet for today, built on the first look and kept for the rest of it."""
     day = date.today().isoformat()
     sheet = None if fresh else db.warmup_get(day)
+    if sheet:
+        # A sheet is kept all day, so one built before an update to drills.py
+        # can be in an older shape. Repair it rather than throw the morning's
+        # answers away; only an unreadable one is built again.
+        fixed = drills.upgrade(sheet["items"])
+        if fixed is None:
+            sheet = None
+        elif fixed != sheet["items"]:
+            db.warmup_set_items(day, fixed)
+            sheet["items"] = fixed
     if not sheet:
         items = drills.build(db.list_words(), day, db.warmup_recent_words(),
                              seed_extra="again" if fresh else "")

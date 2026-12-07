@@ -101,6 +101,16 @@
   .wu-wrong .wu-verdict { color: var(--danger, #e5484d); }
   .wu-shown .wu-verdict { color: var(--muted); font-weight: 600; }
   .wu-wrong input { border-color: var(--danger, #e5484d); }
+  /* On a phone there is no room for the clue beside the phrase, and a clue cut
+     down to "м…" is no clue at all. There the row becomes two lines: the
+     phrase with its box, then the clue with the verdict. One line everywhere
+     it fits. */
+  @media (max-width: 560px) {
+    .wu-line { flex-wrap: wrap; white-space: normal; row-gap: 4px; }
+    .wu-text { flex: 1 1 100%; min-width: 0; flex-wrap: wrap; }
+    .wu-hint { flex: 1 1 auto; white-space: normal; overflow: visible;
+               padding-left: 26px; }
+  }
 
   .diag-row { display: flex; justify-content: space-between; align-items: center;
               gap: 14px; padding: 3px 0; }

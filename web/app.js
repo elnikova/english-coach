@@ -37,6 +37,7 @@ const QUEUEABLE = [
   /^\/api\/words\/\d+$/,                        // level, category, star, note, rename
   /^\/api\/words\/\d+\/collections$/,
   /^\/api\/materials\/\d+$/,                    // lesson notes and level
+  /^\/api\/warmup\/answer$/,                   // one answer on today's sheet
 ];
 function canQueue(path, method) {
   const clean = String(path).split('?')[0];
@@ -340,6 +341,8 @@ const TITLES = {
   materials: ['Materials', 'Lessons the agent built from your material.'],
   words: ['Vocabulary', 'Add a word or phrase and the agent creates a card with a translation and examples.'],
   review: ['Review', 'Cards come back at growing intervals: the better you know a word, the less often you see it.'],
+  warmup: ['Warm-up', 'One sheet a day, built from your own cards. Nothing to choose from — '
+                      + 'you write the answer yourself.'],
   quiz: ['Quiz', 'Quizzes are built from your vocabulary and use no model requests.'],
   chat: ['Coach', 'Write or speak in English — the coach replies and corrects your mistakes.'],
   assistant: ['Assistant', 'Describe a task in your own words. It checks the vocabulary first '
@@ -437,6 +440,7 @@ function drawToday() {
     h('div', {class: 't-sub'},
       t.done ? `${t.learned} learned · ${t.postponed} put off`
              : meta.due ? `${cards(meta.due)} waiting` : 'Nothing is due'),
+    t.warmup ? h('div', {class: 't-sub'}, `${t.warmup} right in the warm-up`) : null,
     t.streak > 1 ? h('div', {class: 't-sub t-streak'}, `${t.streak} days in a row`) : null,
   ];
   for (const id of ['today-side', 'today-review']) {
@@ -1994,22 +1998,52 @@ if (!window.isSecureContext) {
   });
 }
 
+/* Saved data is "best effort" unless the browser is asked to keep it. On a
+   phone that matters: a site kept in a tab, never added to the home screen,
+   is exactly the kind of thing Android clears when it wants space — which
+   looks like the app losing everything by itself. Asking costs nothing and is
+   granted silently once the app is installed. */
+let storageKept = 'not asked yet';
+async function keepStorage() {
+  try {
+    if (!navigator.storage || !navigator.storage.persist) {
+      storageKept = 'this browser does not say';
+      return;
+    }
+    const already = await navigator.storage.persisted();
+    const granted = already || await navigator.storage.persist();
+    storageKept = granted
+      ? 'kept until you clear it'
+      : 'best effort — the phone may clear it. Add the app to the home screen';
+  } catch (error) { storageKept = errorText(error); }
+}
+keepStorage();
+
 /* Device check. On a phone there is no console to look into, so the few
    things that silently differ between devices are shown on request. */
 async function drawDiagnostics() {
   const box = $('diag');
   const voices = safeVoices();
   const english = voices.filter((v) => (v.lang || '').toLowerCase().startsWith('en'));
-  let cached = 0;
+  let cached = 0, savedAt = '', used = '';
   try {
     for (const name of await caches.keys()) {
       cached += (await (await caches.open(name)).keys()).length;
     }
+    const note = await (await caches.open('coach-data')).match('/when-saved');
+    if (note) savedAt = new Date(await note.text()).toLocaleString();
   } catch (e) { cached = -1; }
+  try {
+    const room = await navigator.storage.estimate();
+    if (room && room.usage) used = Math.round(room.usage / 1024 / 1024 * 10) / 10 + ' MB';
+  } catch (e) { /* not every browser offers it */ }
   const lines = [
     ['Address', location.protocol.replace(':', '') + (window.isSecureContext ? ' (secure)' : ' (not secure)')],
     ['Works offline', swState.ok ? 'yes' : 'no — ' + swState.why],
-    ['Pages kept', cached < 0 ? 'cannot tell' : String(cached)],
+    ['Pages kept', cached < 0 ? 'cannot tell'
+                 : String(cached) + (used ? ' · ' + used : '')],
+    ['Cards saved', savedAt || (cached > 0 ? 'not yet' : 'never')],
+    ['Storage', storageKept],
     ['Speaking', !canSpeak ? 'this browser cannot speak'
                 : english.length ? english.length + ' English voice(s)'
                 : voices.length ? 'voices, but none English — install one in the system settings'
@@ -2254,3 +2288,145 @@ $('as-input').addEventListener('keydown', (e) => {
 $('as-input').addEventListener('input', (e) => {
   e.target.style.height = 'auto'; e.target.style.height = e.target.scrollHeight + 'px';
 });
+
+/* ------------------------------------------------------------------ Warm-up
+   The one place in the app with nothing to choose from: the answer is typed.
+   Recognising a word and being able to produce it are different skills, and a
+   thousand cards of multiple choice only trains the first. Each answer is
+   checked here as it is given, and sent to the server, which checks it again
+   against its own copy of the sheet. */
+let sheet = null;
+
+function wuCheckable(input, item, line) {
+  return () => {
+    const typed = input.value;
+    if (!typed.trim() || input.dataset.done === '1') return;
+    const right = item.answers.some(
+      (a) => a.trim().toLowerCase().replace(/[.,!?;:]+$/, '')
+             === typed.trim().toLowerCase().replace(/[.,!?;:]+$/, ''));
+    input.dataset.done = '1';
+    input.disabled = true;
+    line.classList.add(right ? 'wu-right' : 'wu-wrong');
+    const said = h('span', {class: 'wu-verdict'},
+      right ? '✓' : h('span', {}, '✗ ', h('b', {}, item.answers[0])));
+    line.appendChild(said);
+    if (item.term && item.term.toLowerCase() !== (item.answers[0] || '').toLowerCase()) {
+      line.appendChild(h('span', {class: 'muted small'}, ' · ' + item.term));
+    }
+    wuProgress();
+    // The server keeps the record, and offline it waits in the queue
+    api('/api/warmup/answer', {body: {id: item.id, typed}})
+      .catch((err) => { $('wu-error').hidden = false; $('wu-error').textContent = errorText(err); });
+  };
+}
+
+function wuProgress() {
+  const done = document.querySelectorAll('#wu-sheet input[data-done="1"]').length;
+  const right = document.querySelectorAll('#wu-sheet .wu-right').length;
+  const total = (sheet && sheet.items.length) || 0;
+  $('wu-progress').textContent = done
+    ? `${done} of ${total} answered · ${right} right`
+    : `${total} to write out`;
+}
+
+function wuDraw() {
+  const box = $('wu-sheet');
+  box.replaceChildren();
+  if (!sheet || !sheet.items.length) {
+    box.appendChild(h('div', {class: 'empty'},
+      h('h3', {}, 'No sheet yet'),
+      h('p', {}, 'Add a few cards to the vocabulary and the warm-up builds itself from them.')));
+    return;
+  }
+  let lastKind = null;
+  let number = 0;
+  for (const item of sheet.items) {
+    if (item.kind !== lastKind) {
+      lastKind = item.kind;
+      box.appendChild(h('div', {class: 'wu-head'},
+        h('h3', {}, sheet.titles[item.kind] || item.kind),
+        h('p', {class: 'muted small'}, sheet.notes[item.kind] || ''),
+        item.box && item.box.length
+          ? h('div', {class: 'wu-box'}, item.box.map((w) => h('span', {}, w)))
+          : null));
+    }
+    number += 1;
+    const input = h('input', {type: 'text', autocomplete: 'off', autocapitalize: 'off',
+      spellcheck: 'false', 'aria-label': 'Your answer for ' + number});
+    const line = h('div', {class: 'wu-line'},
+      h('span', {class: 'wu-no'}, String(number)),
+      h('span', {class: 'wu-prompt'}, item.prompt),
+      input,
+      item.hint ? h('span', {class: 'wu-hint muted small'}, item.hint) : null);
+
+    const check = wuCheckable(input, item, line);
+    input.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      check();
+      const all = [...document.querySelectorAll('#wu-sheet input:not([disabled])')];
+      if (all.length) all[0].focus();        // straight on to the next unanswered one
+    });
+    input.addEventListener('blur', check);
+
+    const already = sheet.answers[item.id];
+    if (already) {
+      input.value = already.typed;
+      input.dataset.done = '1';
+      input.disabled = true;
+      line.classList.add(already.right ? 'wu-right' : 'wu-wrong');
+      line.appendChild(h('span', {class: 'wu-verdict'},
+        already.right ? '✓' : h('span', {}, '✗ ', h('b', {}, item.answers[0]))));
+    }
+    box.appendChild(line);
+  }
+  wuProgress();
+}
+
+function wuDrawHistory() {
+  const rows = (sheet && sheet.history) || [];
+  const past = rows.filter((r) => r.day !== (sheet && sheet.day) && r.answered);
+  $('wu-history-toggle').hidden = past.length === 0;
+  if (!past.length) return;
+  $('wu-history').replaceChildren(...past.map((r) =>
+    h('div', {class: 'diag-row'},
+      h('span', {class: 'muted'}, r.day),
+      h('span', {}, `${r.right} of ${r.total} right`))));
+}
+
+loaders.warmup = async () => {
+  $('wu-error').hidden = true;
+  if (!sheet) $('wu-sheet').replaceChildren(h('div', {class: 'muted small'}, 'Building today’s sheet…'));
+  try {
+    sheet = await api('/api/warmup');
+  } catch (err) {
+    $('wu-sheet').replaceChildren();
+    $('wu-error').hidden = false;
+    $('wu-error').textContent = errorText(err);
+    return;
+  }
+  wuDraw();
+  wuDrawHistory();
+  const left = sheet.items.length - Object.keys(sheet.answers).length;
+  const badge = $('n-warmup');
+  badge.textContent = left || '';
+  badge.hidden = !left;
+};
+
+$('wu-new').onclick = async () => {
+  $('wu-new').disabled = true;
+  try {
+    sheet = await api('/api/warmup', {body: {}});
+    wuDraw(); wuDrawHistory();
+  } catch (err) {
+    $('wu-error').hidden = false;
+    $('wu-error').textContent = errorText(err);
+  }
+  $('wu-new').disabled = false;
+};
+
+$('wu-history-toggle').onclick = () => {
+  const open = $('wu-history').hidden;
+  $('wu-history').hidden = !open;
+  $('wu-history-toggle').setAttribute('aria-expanded', open ? 'true' : 'false');
+};

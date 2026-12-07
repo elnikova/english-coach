@@ -52,6 +52,12 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     result TEXT DEFAULT '',             -- what came of it, in the agent's words
     created_at TEXT DEFAULT (datetime('now', 'localtime'))
 );
+CREATE TABLE IF NOT EXISTS warmups (
+    day TEXT PRIMARY KEY,               -- one sheet a day, so it is the same all day
+    items TEXT NOT NULL,                -- the exercises, as JSON
+    answers TEXT NOT NULL DEFAULT '{}', -- what was typed, by item id
+    created_at TEXT DEFAULT (datetime('now', 'localtime'))
+);
 CREATE TABLE IF NOT EXISTS agent_notes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     note TEXT NOT NULL UNIQUE,          -- a standing rule the assistant keeps between sessions
@@ -280,6 +286,60 @@ def plan_clear() -> None:
     execute("DELETE FROM agent_tasks")
 
 
+# ---------------------------------------------------------------- warm-up
+
+def warmup_get(day: str) -> dict | None:
+    """The sheet for that day, with whatever has been answered so far."""
+    rows = query("SELECT * FROM warmups WHERE day = ?", (day,))
+    if not rows:
+        return None
+    row = dict(rows[0])
+    row["items"] = json.loads(row["items"] or "[]")
+    row["answers"] = json.loads(row["answers"] or "{}")
+    return row
+
+
+def warmup_save(day: str, items: list[dict]) -> None:
+    """Write the day's sheet, replacing one that was already there."""
+    execute("INSERT INTO warmups (day, items, answers) VALUES (?,?,'{}')"
+            " ON CONFLICT(day) DO UPDATE SET items = excluded.items, answers = '{}'",
+            (day, json.dumps(items, ensure_ascii=False)))
+
+
+def warmup_answer(day: str, item_id: str, typed: str, right: bool) -> dict:
+    """Record one answer and give back everything answered so far."""
+    sheet = warmup_get(day)
+    if not sheet:
+        return {}
+    answers = sheet["answers"]
+    answers[item_id] = {"typed": typed, "right": bool(right)}
+    execute("UPDATE warmups SET answers = ? WHERE day = ?",
+            (json.dumps(answers, ensure_ascii=False), day))
+    return answers
+
+
+def warmup_recent_words(days: int = 14) -> set[int]:
+    """Words drilled lately, so a sheet can prefer the ones that were not."""
+    seen = set()
+    for row in query("SELECT items FROM warmups ORDER BY day DESC LIMIT ?", (days,)):
+        for item in json.loads(row["items"] or "[]"):
+            if item.get("word_id"):
+                seen.add(item["word_id"])
+    return seen
+
+
+def warmup_history(limit: int = 14) -> list[dict]:
+    """How each of the last sheets went."""
+    out = []
+    for row in query("SELECT day, items, answers FROM warmups ORDER BY day DESC LIMIT ?", (limit,)):
+        answers = json.loads(row["answers"] or "{}")
+        out.append({"day": row["day"],
+                    "total": len(json.loads(row["items"] or "[]")),
+                    "answered": len(answers),
+                    "right": sum(1 for a in answers.values() if a.get("right"))})
+    return out
+
+
 def plan_drop() -> str | None:
     """Drop the plan by hand and return the key that brings it back.
 
@@ -365,6 +425,7 @@ def today_progress() -> dict:
     counts = {row["action"]: row["n"] for row in query(
         "SELECT action, COUNT(*) AS n FROM activity WHERE day = ? GROUP BY action", (today,))}
     learned, postponed = counts.get("learned", 0), counts.get("postponed", 0)
+    warmup = counts.get("warmup", 0)      # exercises answered right on the day's sheet
     days = [row["day"] for row in query(
         "SELECT DISTINCT day FROM activity ORDER BY day DESC LIMIT 400")]
     streak, expected = 0, date.today()
@@ -378,7 +439,7 @@ def today_progress() -> dict:
             break
         streak += 1
         expected -= timedelta(days=1)
-    return {"learned": learned, "postponed": postponed,
+    return {"learned": learned, "postponed": postponed, "warmup": warmup,
             "done": learned + postponed, "streak": streak}
 
 

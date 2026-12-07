@@ -17,7 +17,7 @@ const SHELL_PATHS = ['/', '/app.css', '/app.js', '/manifest.json'];
 // What is kept offline. /api/review is not cached on its own: the deck is
 // built from /api/words, or every filter would be a separate cache entry.
 const DATA_PATHS = ['/api/stats', '/api/words', '/api/collections',
-                    '/api/materials', '/api/categories'];
+                    '/api/materials', '/api/categories', '/api/warmup'];
 
 /* Take a snapshot of the data now, rather than hoping the right tab gets
    opened before the laptop goes off. The review deck is built from the saved
@@ -31,6 +31,16 @@ async function saveSnapshot() {
     const response = await fetch(path, {credentials: 'same-origin'});
     if (response.ok) await cache.put(path, response.clone());
   }));
+  await stamp(cache);
+}
+
+/* When the saved copy was last written. Without it, an empty cache and a cache
+   that was never filled look the same, and they have different causes: one is
+   the browser throwing the data away, the other is the app never saving it. */
+async function stamp(cache) {
+  try {
+    await cache.put('/when-saved', new Response(new Date().toISOString()));
+  } catch (error) { /* nothing to report: this is only a note to ourselves */ }
 }
 
 self.addEventListener('install', (event) => {
@@ -112,7 +122,8 @@ async function dataFirst(request, url) {
     const response = await fetch(request);
     if (response.status >= 500) throw new Error('the app answered ' + response.status);
     if (response.ok && DATA_PATHS.includes(url.pathname)) {
-      cache.put(url.pathname, response.clone());
+      await cache.put(url.pathname, response.clone());
+      await stamp(cache);
     }
     return response;
   } catch (error) {

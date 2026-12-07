@@ -27,6 +27,7 @@ from coach.agent import EnglishCoach  # noqa: E402
 from coach.assistant import Assistant  # noqa: E402
 from coach.filler import filler  # noqa: E402
 from coach import deck  # noqa: E402
+from coach import drills  # noqa: E402
 from coach.quiz import build_quiz  # noqa: E402
 from coach.tutor import LEVELS, build_card, build_lesson, categories, detect_kind  # noqa: E402
 
@@ -431,6 +432,49 @@ def undo(data):
     return {"ok": True, "kind": kind}
 
 
+def _warmup_today(fresh: bool = False) -> dict:
+    """The sheet for today, built on the first look and kept for the rest of it."""
+    day = date.today().isoformat()
+    sheet = None if fresh else db.warmup_get(day)
+    if not sheet:
+        items = drills.build(db.list_words(), day, db.warmup_recent_words(),
+                             seed_extra="again" if fresh else "")
+        db.warmup_save(day, items)
+        sheet = db.warmup_get(day)
+    return {"day": day, "items": sheet["items"], "answers": sheet["answers"],
+            "titles": drills.TITLES, "notes": drills.NOTES,
+            "history": db.warmup_history()}
+
+
+def warmup(_=None):
+    return _warmup_today()
+
+
+def warmup_new(_=None):
+    """Another sheet for the same day, for when this one is done."""
+    return _warmup_today(fresh=True)
+
+
+def warmup_answer(data):
+    """Record one answer. The app checks as you type; this is the honest copy,
+    checked again here against the sheet the server holds."""
+    day = date.today().isoformat()
+    sheet = db.warmup_get(day)
+    if not sheet:
+        raise ApiError(404, "There is no sheet for today yet")
+    item_id = str(data.get("id", ""))
+    item = next((i for i in sheet["items"] if i["id"] == item_id), None)
+    if not item:
+        raise ApiError(404, "No such exercise on today's sheet")
+    typed = str(data.get("typed", ""))[:200]
+    right = drills.is_right(typed, item["answers"])
+    answers = db.warmup_answer(day, item_id, typed, right)
+    if right:
+        db.log_activity("warmup", item.get("word_id"))
+    return {"ok": True, "right": right, "answers": item["answers"],
+            "done": len(answers), "correct": sum(1 for a in answers.values() if a.get("right"))}
+
+
 def complete_state(_=None):
     return filler.state()
 
@@ -670,6 +714,8 @@ class Handler(BaseHTTPRequestHandler):
             return quiz(params)
         if path == "/api/complete":
             return complete_state()
+        if path == "/api/warmup":
+            return warmup()
         raise ApiError(404, "Not found")
 
     def _post(self, path, data):
@@ -683,6 +729,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/collections": collection_create,
             "/api/review/resume-all": review_resume_all,
             "/api/complete": complete_run,
+            "/api/warmup": warmup_new,
+            "/api/warmup/answer": warmup_answer,
             "/api/import": import_file,
             "/api/undo": undo,
             "/api/assistant": assistant_send,

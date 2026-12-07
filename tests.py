@@ -733,6 +733,121 @@ def test_import():
     db.delete_word(db.find_word("already here")["id"])
 
 
+def test_warmup():
+    print("\nThe morning warm-up")
+    from coach import drills
+
+    # Enough material of each kind to build a full sheet
+    for term, pos, translation, examples in [
+        ("insist on", "phrase", "наполягати на чомусь (insist on + -ing)", []),
+        ("depend on", "phrase", "залежати від", []),
+        ("wait for", "phrase", "чекати на", []),
+        ("laugh at", "phrase", "сміятися з", []),
+        ("get rid of", "phrase", "позбутися", []),
+        ("make a decision", "phrase", "ухвалити рішення", []),
+        ("take the sack", "phrase", "бути звільненим", []),
+        ("a bunch of keys", "phrase", "зв'язка ключів", []),
+        ("a sheet of glass", "phrase", "лист скла", []),
+        ("deadline", "noun", "кінцевий термін",
+         [{"en": "We moved the deadline to Friday.", "uk": "Ми перенесли термін на пʼятницю."}]),
+        ("rollout", "noun", "розгортання",
+         [{"en": "The rollout starts on Monday.", "uk": "Розгортання починається в понеділок."}]),
+        ("flaky", "adjective", "нестабільний",
+         [{"en": "That test is flaky.", "uk": "Цей тест нестабільний."}]),
+        ("handover", "noun", "передача справ",
+         [{"en": "The handover took an hour.", "uk": "Передача тривала годину."}]),
+    ]:
+        if not db.find_word(term):
+            db.add_word(card(term, translation_uk=translation, examples=examples,
+                             part_of_speech=pos))
+    words = db.list_words()
+
+    sheet = drills.build(words, "2026-03-04")
+    check("a sheet is built", len(sheet) == drills.SIZE, str(len(sheet)))
+    check("the same day gives the same sheet",
+          [i["id"] for i in drills.build(words, "2026-03-04")] == [i["id"] for i in sheet])
+    check("another day gives another one",
+          [i["id"] for i in drills.build(words, "2026-03-05")] != [i["id"] for i in sheet])
+    check("no card appears twice on one sheet",
+          len({i["word_id"] for i in sheet}) == len(sheet))
+    check("every exercise has an answer", all(i["answers"] and i["answers"][0] for i in sheet))
+    check("every gap is really a gap",
+          all("______" in i["prompt"] or i["kind"] == "translation" for i in sheet),
+          str([i["prompt"] for i in sheet if "______" not in i["prompt"]][:2]))
+    kinds = {i["kind"] for i in sheet}
+    check("several kinds are mixed in", len(kinds) >= 3, str(kinds))
+    order = list(drills.BUILDERS)
+    blocks = [k for i, k in enumerate([i["kind"] for i in sheet])
+              if i == 0 or k != [x["kind"] for x in sheet][i - 1]]
+    check("each kind sits in one block",
+          len(blocks) == len(set(blocks)), str(blocks))
+    check("and the blocks follow a fixed order",
+          [order.index(k) for k in blocks] == sorted(order.index(k) for k in blocks), str(blocks))
+    check("exercises with a box have one",
+          all(i["box"] for i in sheet if i["kind"] in ("verb", "unit")), "")
+
+    # The clue must not contain the answer
+    for item in drills.build(words, "2026-03-04"):
+        for answer in item["answers"]:
+            check(f"the clue hides the answer ({item['kind']})",
+                  answer.lower() not in item["hint"].lower(), f"{item['hint']} / {answer}")
+            break
+        break
+    insist = [i for i in drills._preposition_items(words) if i["term"] == "insist on"]
+    check("a translation that spells the phrase out is masked",
+          insist and "insist on" not in insist[0]["hint"], str(insist[:1]))
+
+    # Answers are forgiving about shape, strict about the word
+    check("case does not matter", drills.is_right("ON", ["on"]))
+    check("spaces do not matter", drills.is_right("  for ", ["for"]))
+    check("a full stop does not matter", drills.is_right("for.", ["for"]))
+    check("a different word is wrong", drills.is_right("at", ["for"]) is False)
+    check("an empty answer is wrong", drills.is_right("   ", ["for"]) is False)
+    check("any of several right answers counts",
+          drills.is_right("in general", ["on the whole", "in general"]))
+
+    # A word with several cards sharing a meaning accepts all of them
+    db.add_word(card("in general", translation_uk="загалом"))
+    db.add_word(card("on the whole", translation_uk="загалом"))
+    both = [i for i in drills._translation_items(db.list_words()) if i["prompt"] == "загалом"]
+    check("cards that mean the same accept each other",
+          both and len(both[0]["answers"]) >= 2, str(both[:1]))
+
+    # Patterns with a hole of their own make nonsense gaps
+    db.add_word(card("as ... as", translation_uk="такий, як"))
+    check("a term with its own gap is left out",
+          all("..." not in i["term"] for i in drills.build(db.list_words(), "2026-03-06")))
+
+    # The sheet is stored for the day and remembers what was answered
+    db.warmup_save("2026-03-04", sheet)
+    stored = db.warmup_get("2026-03-04")
+    check("the sheet is stored", len(stored["items"]) == len(sheet))
+    db.warmup_answer("2026-03-04", sheet[0]["id"], "typed", True)
+    db.warmup_answer("2026-03-04", sheet[1]["id"], "nope", False)
+    again = db.warmup_get("2026-03-04")
+    check("answers are kept", len(again["answers"]) == 2, str(again["answers"]))
+    check("right and wrong are told apart",
+          again["answers"][sheet[0]["id"]]["right"] is True
+          and again["answers"][sheet[1]["id"]]["right"] is False)
+    history = db.warmup_history()
+    check("the history counts the right ones",
+          history and history[0]["right"] == 1 and history[0]["answered"] == 2, str(history[:1]))
+    check("words used lately are remembered",
+          sheet[0]["word_id"] in db.warmup_recent_words())
+    check("a new sheet avoids them",
+          len({i["word_id"] for i in drills.build(words, "2026-03-04",
+                                                  db.warmup_recent_words())}
+              & db.warmup_recent_words()) < len(sheet),
+          "")
+
+    # A second sheet on the same day is a different draw
+    check("another sheet for the same day differs",
+          [i["id"] for i in drills.build(words, "2026-03-04", seed_extra="again")]
+          != [i["id"] for i in sheet])
+
+    db.execute("DELETE FROM warmups WHERE day LIKE '2026-03-%'")
+
+
 def test_offline_deck():
     """One file with the cards in it, for a phone with no server."""
     print("\nThe take-away deck")
@@ -946,6 +1061,7 @@ def main():
         test_quiz()
         test_api()
         test_session_deck()
+        test_warmup()
         test_offline_deck()
         test_filler()
         test_import()

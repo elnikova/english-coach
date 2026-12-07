@@ -69,6 +69,28 @@
   .fgroup.check { gap: 6px; }
   .fgroup.check input { width: 17px; height: 17px; accent-color: var(--accent); }
 
+.wu-head { margin: 22px 0 10px; }
+  .wu-head:first-child { margin-top: 0; }
+  .wu-head h3 { margin: 0 0 2px; font-size: 15px; }
+  .wu-head p { margin: 0; }
+  .wu-box { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; padding: 10px 12px;
+            background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+  .wu-box span { font-weight: 600; font-size: 13.5px; padding: 2px 8px;
+                 border-radius: 8px; background: var(--bg); }
+  .wu-line { display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
+             padding: 9px 12px; border-bottom: 1px solid var(--line); }
+  .wu-no { color: var(--muted); font-size: 12px; min-width: 18px; font-variant-numeric: tabular-nums; }
+  .wu-prompt { flex: 1 1 240px; min-width: 0; }
+  .wu-line input { flex: 0 1 190px; min-width: 130px; padding: 9px 11px; font: inherit;
+                   border: 1px solid var(--line); border-radius: 10px;
+                   background: var(--panel); color: var(--ink); }
+  .wu-line input:disabled { opacity: 1; background: transparent; border-style: dashed; }
+  .wu-hint { flex: 1 1 100%; margin-left: 28px; }
+  .wu-verdict { font-weight: 700; }
+  .wu-right .wu-verdict { color: #1f9d5b; }
+  .wu-wrong .wu-verdict { color: var(--danger, #e5484d); font-weight: 600; }
+  .wu-wrong input { border-color: var(--danger, #e5484d); }
+
   .diag-row { display: flex; justify-content: space-between; align-items: center;
               gap: 14px; padding: 3px 0; }
   .seg.sm button { padding: 3px 10px; font-size: 12px; }

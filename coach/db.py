@@ -306,13 +306,14 @@ def warmup_save(day: str, items: list[dict]) -> None:
             (day, json.dumps(items, ensure_ascii=False)))
 
 
-def warmup_answer(day: str, item_id: str, typed: str, right: bool) -> dict:
+def warmup_answer(day: str, item_id: str, typed: str, right: bool,
+                  shown: bool = False) -> dict:
     """Record one answer and give back everything answered so far."""
     sheet = warmup_get(day)
     if not sheet:
         return {}
     answers = sheet["answers"]
-    answers[item_id] = {"typed": typed, "right": bool(right)}
+    answers[item_id] = {"typed": typed, "right": bool(right), "shown": bool(shown)}
     execute("UPDATE warmups SET answers = ? WHERE day = ?",
             (json.dumps(answers, ensure_ascii=False), day))
     return answers
@@ -336,7 +337,8 @@ def warmup_history(limit: int = 14) -> list[dict]:
         out.append({"day": row["day"],
                     "total": len(json.loads(row["items"] or "[]")),
                     "answered": len(answers),
-                    "right": sum(1 for a in answers.values() if a.get("right"))})
+                    "right": sum(1 for a in answers.values() if a.get("right")),
+                    "shown": sum(1 for a in answers.values() if a.get("shown"))})
     return out
 
 

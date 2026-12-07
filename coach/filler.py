@@ -63,11 +63,13 @@ class Filler:
     def _wait(self, seconds: float) -> bool:
         """Sleep in short steps so Stop is felt at once. False means: stop now."""
         until = time.monotonic() + seconds
-        while time.monotonic() < until:
+        while True:
+            left = until - time.monotonic()
+            if left <= 0:
+                return self.running
             if not self.running:
                 return False
-            time.sleep(0.5)
-        return self.running
+            time.sleep(min(0.5, left))   # never longer than what is left to wait
 
     def _work(self) -> None:
         quota_hits = 0
@@ -103,8 +105,17 @@ class Filler:
                     continue
                 if item:
                     db.complete_word(row["id"], item)
-                    self.done += 1
-                    self.message = ""
+                    after = db.get_word(row["id"]) or {}
+                    if after.get("examples"):
+                        self.done += 1
+                        self.message = ""
+                    else:
+                        # It was written and the card is still short. Without
+                        # this the same card would come back for ever, a
+                        # request every twelve seconds, until the quota is gone.
+                        self._skip.add(row["id"])
+                        self.failed += 1
+                        self.message = f"{row['term']}: nothing could be built for it"
                 else:
                     self._skip.add(row["id"])
                     self.failed += 1

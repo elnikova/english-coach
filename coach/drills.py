@@ -41,12 +41,12 @@ def is_right(typed: str, answers: list[str]) -> bool:
     return bool(got) and any(got == _normal(a) for a in answers)
 
 
-def _blank(sentence: str, term: str) -> str | None:
-    """Replace the whole term in a sentence with a gap, or None if it is not there."""
-    pattern = re.compile(r"(?<![\w-])" + re.escape(term) + r"(?![\w-])", re.IGNORECASE)
-    if not pattern.search(sentence):
+def _split(sentence: str, term: str) -> tuple[str, str] | None:
+    """The sentence in two, around the first place the term appears."""
+    found = re.search(r"(?<![\w-])" + re.escape(term) + r"(?![\w-])", sentence, re.IGNORECASE)
+    if not found:
         return None
-    return pattern.sub("______", sentence, count=1)
+    return sentence[:found.start()].rstrip(), sentence[found.end():].lstrip()
 
 
 def _examples(word: dict) -> list[dict]:
@@ -80,8 +80,11 @@ def _mask(hint: str, answers: list[str]) -> str:
     return " ".join(text.split())
 
 
-def _item(kind, word, prompt, answers, hint="", box=None):
-    return {"id": f"{kind}-{word['id']}", "kind": kind, "prompt": prompt,
+def _item(kind, word, before, after, answers, hint="", box=None):
+    """before and after are the two halves of the line; the gap between them is
+    where the answer goes. No underscores: the box on the page is the gap."""
+    return {"id": f"{kind}-{word['id']}", "kind": kind,
+            "before": before, "after": after,
             "answers": answers, "hint": _mask(hint, answers), "box": box or [],
             "word_id": word["id"], "term": word["term"]}
 
@@ -98,8 +101,7 @@ def _preposition_items(words):
         last = parts[-1].lower()
         if last not in PREPOSITIONS or parts[-2].lower() in PREPOSITIONS:
             continue
-        out.append(_item("preposition", word,
-                         " ".join(parts[:-1]) + " ______", [last],
+        out.append(_item("preposition", word, " ".join(parts[:-1]), "", [last],
                          word.get("translation", "")))
     return out
 
@@ -114,8 +116,7 @@ def _verb_items(words):
         first = parts[0].lower()
         if first not in COMMON_VERBS:
             continue
-        out.append(_item("verb", word,
-                         "______ " + " ".join(parts[1:]), [first],
+        out.append(_item("verb", word, "", " ".join(parts[1:]), [first],
                          word.get("translation", ""), COMMON_VERBS))
     return out
 
@@ -130,7 +131,7 @@ def _unit_items(words):
         units.add(match.group(1).lower())
         found.append((word, match.group(1).lower(), match.group(2)))
     box = sorted(units)
-    return [_item("unit", word, f"a ______ of {rest}", [unit],
+    return [_item("unit", word, "a", f"of {rest}", [unit],
                   word.get("translation", ""), box)
             for word, unit, rest in found]
 
@@ -140,9 +141,9 @@ def _sentence_items(words):
     out = []
     for word in words:
         for example in _examples(word):
-            gapped = _blank(example["en"], word["term"])
-            if gapped and gapped != example["en"]:
-                out.append(_item("sentence", word, gapped, [word["term"]],
+            halves = _split(example["en"], word["term"])
+            if halves:
+                out.append(_item("sentence", word, halves[0], halves[1], [word["term"]],
                                  example.get("uk") or word.get("translation", "")))
                 break
     return out
@@ -168,7 +169,7 @@ def _translation_items(words):
             continue
         answers = [w["term"] for w in group]
         for word in group:
-            out.append(_item("translation", word, word["translation"], answers,
+            out.append(_item("translation", word, word["translation"], "", answers,
                              word.get("part_of_speech", "")))
     return out
 
@@ -181,7 +182,9 @@ BUILDERS = {
     "translation": _translation_items,
 }
 # How many of each a full sheet would like. Short of material, the others grow.
-WANTED = {"preposition": 4, "verb": 3, "unit": 2, "sentence": 4, "translation": 2}
+# Only the collocation kinds for now: the phrase is the unit worth drilling.
+# The other two builders stay ready above, for when whole sentences are wanted.
+WANTED = {"preposition": 7, "verb": 5, "unit": 3}
 
 
 def build(words: list[dict], day: str | None = None, seen: set[int] | None = None,
@@ -197,7 +200,8 @@ def build(words: list[dict], day: str | None = None, seen: set[int] | None = Non
     rand = random.Random(f"{day}:{len(usable)}:{seed_extra}")
 
     pools = {}
-    for kind, builder in BUILDERS.items():
+    for kind in WANTED:
+        builder = BUILDERS[kind]
         items = builder(usable)
         # Words not drilled in the last couple of weeks come first
         fresh = [i for i in items if i["word_id"] not in seen]
@@ -228,7 +232,7 @@ def build(words: list[dict], day: str | None = None, seen: set[int] | None = Non
             break
 
     # Group the kinds together, the way a worksheet is laid out
-    order = list(BUILDERS)
+    order = list(WANTED)
     sheet.sort(key=lambda i: order.index(i["kind"]))
     return sheet[:size]
 

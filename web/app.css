@@ -77,18 +77,29 @@
             background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
   .wu-box span { font-weight: 600; font-size: 13.5px; padding: 2px 8px;
                  border-radius: 8px; background: var(--bg); }
-  .wu-line { display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
-             padding: 9px 12px; border-bottom: 1px solid var(--line); }
-  .wu-no { color: var(--muted); font-size: 12px; min-width: 18px; font-variant-numeric: tabular-nums; }
-  .wu-prompt { flex: 1 1 240px; min-width: 0; }
-  .wu-line input { flex: 0 1 190px; min-width: 130px; padding: 9px 11px; font: inherit;
-                   border: 1px solid var(--line); border-radius: 10px;
-                   background: var(--panel); color: var(--ink); }
+  .wu-line { display: flex; align-items: center; gap: 10px; white-space: nowrap;
+             padding: 7px 10px; border-bottom: 1px solid var(--line); }
+  .wu-no { color: var(--muted); font-size: 12px; min-width: 16px; flex: none;
+           font-variant-numeric: tabular-nums; }
+  /* The text and the box are one phrase, so the line reads straight through */
+  /* a floor on the width so the clues start at roughly the same place */
+  .wu-text { display: flex; align-items: center; gap: 6px; flex: none; min-width: 15em; }
+  /* type is named so this beats the general input rule, which is taller */
+  /* One line per exercise, but still something a thumb can hit */
+  .wu-line input[type=text] { width: 7.5em; min-width: 70px; padding: 5px 9px;
+                              min-height: 40px; border-radius: 9px; }
   .wu-line input:disabled { opacity: 1; background: transparent; border-style: dashed; }
-  .wu-hint { flex: 1 1 100%; margin-left: 28px; }
-  .wu-verdict { font-weight: 700; }
+  .wu-hint { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+             cursor: pointer; }
+  .wu-hint.open { white-space: normal; overflow: visible; }
+  .wu-eye { flex: none; margin-left: auto; background: none; border: 1px solid var(--line);
+            border-radius: 9px; padding: 4px 10px; font: inherit; font-size: 12.5px;
+            color: var(--muted); cursor: pointer; }
+  .wu-eye:hover { color: var(--ink); }
+  .wu-verdict { flex: none; margin-left: auto; font-weight: 700; font-size: 13.5px; }
   .wu-right .wu-verdict { color: #1f9d5b; }
-  .wu-wrong .wu-verdict { color: var(--danger, #e5484d); font-weight: 600; }
+  .wu-wrong .wu-verdict { color: var(--danger, #e5484d); }
+  .wu-shown .wu-verdict { color: var(--muted); font-weight: 600; }
   .wu-wrong input { border-color: var(--danger, #e5484d); }
 
   .diag-row { display: flex; justify-content: space-between; align-items: center;

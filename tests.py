@@ -748,6 +748,24 @@ def test_warmup():
         ("take the sack", "phrase", "бути звільненим", []),
         ("a bunch of keys", "phrase", "зв'язка ключів", []),
         ("a sheet of glass", "phrase", "лист скла", []),
+        ("a bar of chocolate", "phrase", "плитка шоколаду", []),
+        ("a pair of gloves", "phrase", "пара рукавичок", []),
+        ("belong to", "phrase", "належати комусь", []),
+        ("apply for", "phrase", "подавати заявку на", []),
+        ("rely on", "phrase", "покладатися на", []),
+        ("agree with", "phrase", "погоджуватися з", []),
+        ("object to", "phrase", "заперечувати проти", []),
+        ("succeed at", "phrase", "мати успіх у", []),
+        ("recover from", "phrase", "одужувати після", []),
+        ("concentrate on", "phrase", "зосереджуватися на", []),
+        ("switch to", "phrase", "перемикатися на", []),
+        ("report to", "phrase", "звітувати перед", []),
+        ("make a start", "phrase", "почати", []),
+        ("take a break", "phrase", "зробити перерву", []),
+        ("have a go", "phrase", "спробувати", []),
+        ("give a hand", "phrase", "допомогти", []),
+        ("keep an eye", "phrase", "наглядати", []),
+        ("put an end", "phrase", "покласти край", []),
         ("deadline", "noun", "кінцевий термін",
          [{"en": "We moved the deadline to Friday.", "uk": "Ми перенесли термін на пʼятницю."}]),
         ("rollout", "noun", "розгортання",
@@ -771,9 +789,13 @@ def test_warmup():
     check("no card appears twice on one sheet",
           len({i["word_id"] for i in sheet}) == len(sheet))
     check("every exercise has an answer", all(i["answers"] and i["answers"][0] for i in sheet))
-    check("every gap is really a gap",
-          all("______" in i["prompt"] or i["kind"] == "translation" for i in sheet),
-          str([i["prompt"] for i in sheet if "______" not in i["prompt"]][:2]))
+    check("the line is split around the gap, with no underscores drawn",
+          all(("before" in i and "after" in i)
+              and "_" not in i["before"] and "_" not in i["after"] for i in sheet),
+          str([(i["before"], i["after"]) for i in sheet][:2]))
+    check("only collocation exercises for now",
+          {i["kind"] for i in sheet} <= {"preposition", "verb", "unit"},
+          str({i["kind"] for i in sheet}))
     kinds = {i["kind"] for i in sheet}
     check("several kinds are mixed in", len(kinds) >= 3, str(kinds))
     order = list(drills.BUILDERS)
@@ -809,7 +831,7 @@ def test_warmup():
     # A word with several cards sharing a meaning accepts all of them
     db.add_word(card("in general", translation_uk="загалом"))
     db.add_word(card("on the whole", translation_uk="загалом"))
-    both = [i for i in drills._translation_items(db.list_words()) if i["prompt"] == "загалом"]
+    both = [i for i in drills._translation_items(db.list_words()) if i["before"] == "загалом"]
     check("cards that mean the same accept each other",
           both and len(both[0]["answers"]) >= 2, str(both[:1]))
 
@@ -824,14 +846,19 @@ def test_warmup():
     check("the sheet is stored", len(stored["items"]) == len(sheet))
     db.warmup_answer("2026-03-04", sheet[0]["id"], "typed", True)
     db.warmup_answer("2026-03-04", sheet[1]["id"], "nope", False)
+    db.warmup_answer("2026-03-04", sheet[2]["id"], "", False, shown=True)
     again = db.warmup_get("2026-03-04")
-    check("answers are kept", len(again["answers"]) == 2, str(again["answers"]))
+    check("answers are kept", len(again["answers"]) == 3, str(again["answers"]))
+    check("looking the answer up is its own state",
+          again["answers"][sheet[2]["id"]]["shown"] is True
+          and again["answers"][sheet[2]["id"]]["right"] is False)
     check("right and wrong are told apart",
           again["answers"][sheet[0]["id"]]["right"] is True
           and again["answers"][sheet[1]["id"]]["right"] is False)
     history = db.warmup_history()
     check("the history counts the right ones",
-          history and history[0]["right"] == 1 and history[0]["answered"] == 2, str(history[:1]))
+          history and history[0]["right"] == 1 and history[0]["answered"] == 3, str(history[:1]))
+    check("and counts the looked-up ones apart", history[0]["shown"] == 1, str(history[:1]))
     check("words used lately are remembered",
           sheet[0]["word_id"] in db.warmup_recent_words())
     check("a new sheet avoids them",
@@ -909,7 +936,8 @@ def test_filler():
             if not job.running:
                 break
             time.sleep(0.1)
-        check("it finished on its own", job.running is False)
+        check("it finished on its own", job.running is False,
+              f"{job.done} done, {job.failed} failed, {job.message}, left {db.incomplete_count()}")
         check("every stub was tried", set(built) >= {"stub one", "stub two", "impossible"}, str(built))
         check("the ones it could build are filled in",
               bool(db.find_word("stub one")["examples"]), str(db.find_word("stub one")["examples"]))

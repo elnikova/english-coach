@@ -2297,35 +2297,39 @@ $('as-input').addEventListener('input', (e) => {
    against its own copy of the sheet. */
 let sheet = null;
 
+function wuSettle(line, input, item, state) {
+  /* One of three endings: right, wrong, or looked up. Looking it up is not a
+     wrong answer — it is the honest "I did not know", and it is counted apart. */
+  input.dataset.done = '1';
+  input.disabled = true;
+  line.querySelector('.wu-eye')?.remove();
+  line.classList.add(state === 'right' ? 'wu-right' : state === 'wrong' ? 'wu-wrong' : 'wu-shown');
+  const mark = state === 'right' ? '✓' : state === 'wrong' ? '✗' : '👁';
+  const verdict = h('span', {class: 'wu-verdict'}, mark);
+  if (state !== 'right') verdict.append(' ' + item.answers[0]);
+  line.appendChild(verdict);
+  wuProgress();
+}
+
 function wuCheckable(input, item, line) {
   return () => {
     const typed = input.value;
     if (!typed.trim() || input.dataset.done === '1') return;
-    const right = item.answers.some(
-      (a) => a.trim().toLowerCase().replace(/[.,!?;:]+$/, '')
-             === typed.trim().toLowerCase().replace(/[.,!?;:]+$/, ''));
-    input.dataset.done = '1';
-    input.disabled = true;
-    line.classList.add(right ? 'wu-right' : 'wu-wrong');
-    const said = h('span', {class: 'wu-verdict'},
-      right ? '✓' : h('span', {}, '✗ ', h('b', {}, item.answers[0])));
-    line.appendChild(said);
-    if (item.term && item.term.toLowerCase() !== (item.answers[0] || '').toLowerCase()) {
-      line.appendChild(h('span', {class: 'muted small'}, ' · ' + item.term));
-    }
-    wuProgress();
-    // The server keeps the record, and offline it waits in the queue
+    const tidy = (t) => t.trim().toLowerCase().replace(/[.,!?;:]+$/, '');
+    const right = item.answers.some((a) => tidy(a) === tidy(typed));
+    wuSettle(line, input, item, right ? 'right' : 'wrong');
     api('/api/warmup/answer', {body: {id: item.id, typed}})
       .catch((err) => { $('wu-error').hidden = false; $('wu-error').textContent = errorText(err); });
   };
 }
 
 function wuProgress() {
-  const done = document.querySelectorAll('#wu-sheet input[data-done="1"]').length;
   const right = document.querySelectorAll('#wu-sheet .wu-right').length;
+  const shown = document.querySelectorAll('#wu-sheet .wu-shown').length;
+  const done = document.querySelectorAll('#wu-sheet input[data-done="1"]').length;
   const total = (sheet && sheet.items.length) || 0;
   $('wu-progress').textContent = done
-    ? `${done} of ${total} answered · ${right} right`
+    ? `${done} of ${total} · ${right} right` + (shown ? ` · ${shown} looked up` : '')
     : `${total} to write out`;
 }
 
@@ -2351,13 +2355,20 @@ function wuDraw() {
           : null));
     }
     number += 1;
+    // The box sits where the gap is, so the line reads straight through
     const input = h('input', {type: 'text', autocomplete: 'off', autocapitalize: 'off',
-      spellcheck: 'false', 'aria-label': 'Your answer for ' + number});
+      spellcheck: 'false', size: '10',
+      'aria-label': 'The missing word in item ' + number});
+    const text = h('span', {class: 'wu-text'},
+      item.before ? h('span', {}, item.before + ' ') : null,
+      input,
+      item.after ? h('span', {}, ' ' + item.after) : null);
+
     const line = h('div', {class: 'wu-line'},
       h('span', {class: 'wu-no'}, String(number)),
-      h('span', {class: 'wu-prompt'}, item.prompt),
-      input,
-      item.hint ? h('span', {class: 'wu-hint muted small'}, item.hint) : null);
+      text,
+      item.hint ? h('span', {class: 'wu-hint muted small',
+                             onclick: (e) => e.target.classList.toggle('open')}, item.hint) : null);
 
     const check = wuCheckable(input, item, line);
     input.addEventListener('keydown', (e) => {
@@ -2365,18 +2376,25 @@ function wuDraw() {
       e.preventDefault();
       check();
       const all = [...document.querySelectorAll('#wu-sheet input:not([disabled])')];
-      if (all.length) all[0].focus();        // straight on to the next unanswered one
+      if (all.length) all[0].focus();
     });
     input.addEventListener('blur', check);
 
     const already = sheet.answers[item.id];
     if (already) {
-      input.value = already.typed;
-      input.dataset.done = '1';
-      input.disabled = true;
-      line.classList.add(already.right ? 'wu-right' : 'wu-wrong');
-      line.appendChild(h('span', {class: 'wu-verdict'},
-        already.right ? '✓' : h('span', {}, '✗ ', h('b', {}, item.answers[0]))));
+      input.value = already.shown ? item.answers[0] : already.typed;
+      wuSettle(line, input, item,
+               already.right ? 'right' : already.shown ? 'shown' : 'wrong');
+    } else {
+      // Not knowing is allowed: the answer can be asked for, and is counted apart
+      line.appendChild(h('button', {class: 'wu-eye', type: 'button',
+        'aria-label': 'Show the answer for item ' + number,
+        onclick: () => {
+          input.value = item.answers[0];
+          wuSettle(line, input, item, 'shown');
+          api('/api/warmup/answer', {body: {id: item.id, typed: '', shown: true}})
+            .catch((err) => { $('wu-error').hidden = false; $('wu-error').textContent = errorText(err); });
+        }}, 'Show'));
     }
     box.appendChild(line);
   }
@@ -2391,7 +2409,8 @@ function wuDrawHistory() {
   $('wu-history').replaceChildren(...past.map((r) =>
     h('div', {class: 'diag-row'},
       h('span', {class: 'muted'}, r.day),
-      h('span', {}, `${r.right} of ${r.total} right`))));
+      h('span', {}, `${r.right} of ${r.total} right`
+                    + (r.shown ? ` · ${r.shown} looked up` : '')))));
 }
 
 loaders.warmup = async () => {

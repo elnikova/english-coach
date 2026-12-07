@@ -466,9 +466,12 @@ def warmup_answer(data):
     item = next((i for i in sheet["items"] if i["id"] == item_id), None)
     if not item:
         raise ApiError(404, "No such exercise on today's sheet")
+    # Looking the answer up is its own state: not right, but not a wrong guess
+    # either, and counting it as one would make the score a lie.
+    shown = bool(data.get("shown"))
     typed = str(data.get("typed", ""))[:200]
-    right = drills.is_right(typed, item["answers"])
-    answers = db.warmup_answer(day, item_id, typed, right)
+    right = False if shown else drills.is_right(typed, item["answers"])
+    answers = db.warmup_answer(day, item_id, typed, right, shown)
     if right:
         db.log_activity("warmup", item.get("word_id"))
     return {"ok": True, "right": right, "answers": item["answers"],

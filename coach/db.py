@@ -427,6 +427,38 @@ def log_activity(action: str, word_id: int | None = None) -> None:
             (date.today().isoformat(), action, word_id))
 
 
+def activity_days(days: int = 56) -> list[dict]:
+    """One row per day for the chart: what was done, oldest first. Days with
+    nothing done are filled in, or the chart would lie about how steady it was."""
+    rows = query("SELECT day, action, COUNT(*) AS n FROM activity"
+                 " WHERE day >= ? GROUP BY day, action",
+                 ((date.today() - timedelta(days=days - 1)).isoformat(),))
+    counts: dict[str, dict[str, int]] = {}
+    for row in rows:
+        counts.setdefault(row["day"], {})[row["action"]] = row["n"]
+    out = []
+    for step in range(days - 1, -1, -1):
+        day = (date.today() - timedelta(days=step)).isoformat()
+        got = counts.get(day, {})
+        out.append({"day": day, "learned": got.get("learned", 0),
+                    "postponed": got.get("postponed", 0), "warmup": got.get("warmup", 0)})
+    return out
+
+
+def shape_of_vocabulary() -> dict:
+    """The breakdowns the statistics page draws: by level, and by how finished
+    the cards are. Both come from one pass so the numbers cannot disagree."""
+    levels = {row["level"] or "—": row["n"] for row in
+              query("SELECT level, COUNT(*) AS n FROM words GROUP BY level ORDER BY level")}
+    parts = {row["part_of_speech"] or "—": row["n"] for row in
+             query("SELECT part_of_speech, COUNT(*) AS n FROM words"
+                   " GROUP BY part_of_speech ORDER BY n DESC LIMIT 12")}
+    added = [{"day": row["day"], "n": row["n"]} for row in
+             query("SELECT substr(created_at, 1, 7) AS day, COUNT(*) AS n FROM words"
+                   " GROUP BY day ORDER BY day")]
+    return {"levels": levels, "parts": parts, "added": added}
+
+
 def today_progress() -> dict:
     """How many cards were done today, and how many days in a row you have studied."""
     today = date.today().isoformat()

@@ -662,6 +662,24 @@ def test_irregular_verbs():
         db.delete_word(row["id"])
 
 
+def test_statistics_page():
+    print("\nStatistics")
+    import web
+    answer = web.progress()
+    check("eight weeks of days, oldest first", len(answer["days"]) == 56
+          and answer["days"][0]["day"] < answer["days"][-1]["day"])
+    check("every day is there, even the empty ones",
+          all({"day", "learned", "postponed", "warmup"} <= set(d) for d in answer["days"]))
+    shape = answer["shape"]
+    check("the levels add up to the vocabulary",
+          sum(shape["levels"].values()) == db.query("SELECT COUNT(*) n FROM words")[0]["n"],
+          f'{sum(shape["levels"].values())} vs {db.query("SELECT COUNT(*) n FROM words")[0]["n"]}')
+    check("parts of speech are counted", isinstance(shape["parts"], dict))
+    check("cards added are grouped by month",
+          all(len(row["day"]) == 7 for row in shape["added"]), str(shape["added"][:2]))
+    check("today's progress comes with it", "streak" in answer["today"])
+
+
 def test_auth():
     print("\nPassword (COACH_TOKEN)")
     import importlib
@@ -1191,6 +1209,7 @@ def main():
         test_one_list_of_levels()
         test_alphabet_ignores_articles()
         test_irregular_verbs()
+        test_statistics_page()
         test_auth()
         test_other_sites()
     finally:

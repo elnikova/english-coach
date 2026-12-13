@@ -171,6 +171,42 @@
     .iv-verdict, .iv-row .wu-eye { order: 5; margin-left: auto; }
   }
 
+
+/* Statistics. The chart is forty-odd rectangles rather than a charting
+   library: the page has to open with the laptop off, like the rest. */
+.st-nums { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
+  .st-num { padding: 2px 0; }
+  .st-n { font-size: 26px; font-weight: 700; line-height: 1.1; }
+  .st-l { color: var(--muted); font-size: 13px; margin-top: 2px; }
+  .st-note { margin-top: 2px; }
+  .st-chart { margin-top: 4px; }
+  .st-bars { display: flex; align-items: flex-end; gap: 3px; height: 130px; }
+  .st-bar { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column;
+            justify-content: flex-end; height: 100%; }
+  .st-stack { display: flex; flex-direction: column-reverse; justify-content: flex-start;
+              height: 100%; border-radius: 4px; overflow: hidden; }
+  .st-part { display: block; width: 100%; min-height: 2px; }
+  .st-done { background: var(--accent, #7c5cff); }
+  .st-off { background: color-mix(in srgb, var(--accent, #7c5cff) 45%, transparent); }
+  .st-warm { background: #1f9d5b; }
+  .st-empty .st-stack { background: var(--line); height: 2px; align-self: flex-end; }
+  /* Only every seventh tick is drawn, or fifty-six letters turn into a smudge */
+  .st-tick { color: var(--muted); font-size: 10px; text-align: center; margin-top: 4px;
+             overflow: hidden; }
+  .st-bar:not(:nth-child(7n+1)) .st-tick { visibility: hidden; }
+  .st-key { gap: 14px; margin-top: 10px; color: var(--muted); font-size: 12.5px;
+            flex-wrap: wrap; }
+  .st-key i { display: inline-block; width: 10px; height: 10px; border-radius: 3px;
+              margin-right: 5px; vertical-align: -1px; }
+  .st-split { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content;
+              gap: 6px 10px; align-items: center; }
+  .st-split-l { font-size: 13.5px; }
+  .st-split-bar { background: var(--line); border-radius: 5px; height: 10px; }
+  .st-split-bar span { display: block; height: 100%; border-radius: 5px;
+                       background: var(--accent, #7c5cff); min-width: 3px; }
+  .st-split-n { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+  #stats .diag { display: block; }
+
   .diag-row { display: flex; justify-content: space-between; align-items: center;
               gap: 14px; padding: 3px 0; }
   .seg.sm button { padding: 3px 10px; font-size: 12px; }

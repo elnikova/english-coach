@@ -344,6 +344,7 @@ const TITLES = {
   warmup: ['Warm-up', 'One sheet a day, built from your own cards. Nothing to choose from — '
                       + 'you write the answer yourself.'],
   quiz: ['Quiz', 'Quizzes are built from your vocabulary and use no model requests.'],
+  stats: ['Stats', 'What you did, what the vocabulary is made of, and how this device is holding it.'],
   verbs: ['Irregular verbs', 'Grouped by what the forms do, not by the alphabet — '
                              + 'put, cut and shut behave the same, so they sit together.'],
   chat: ['Coach', 'Write or speak in English — the coach replies and corrects your mistakes.'],
@@ -445,12 +446,9 @@ function drawToday() {
     t.warmup ? h('div', {class: 't-sub'}, `${t.warmup} right in the warm-up`) : null,
     t.streak > 1 ? h('div', {class: 't-sub t-streak'}, `${t.streak} days in a row`) : null,
   ];
-  for (const id of ['today-side', 'today-review']) {
-    const box = $(id);
-    if (!box) continue;
-    box.replaceChildren(...body.filter(Boolean).map((node) => node.cloneNode(true)));
-    box.hidden = !meta.words;
-  }
+  const box = $('st-today');
+  if (!box) return;                      // only the statistics page shows this
+  box.replaceChildren(...body.filter(Boolean));
 }
 
 /* Collapsing the filters. The button only appears on a narrow screen — CSS
@@ -1456,6 +1454,7 @@ $('cat-add').addEventListener('submit', async (e) => {
 
 // ---------- Review ----------
 const SIDES = [['en', 'English'], ['uk', 'Ukrainian'], ['random', 'Random']];
+let reviewDeck = '';   // '' study · favorites · learned
 let reviewSide = 'en', reviewCollection = '', reviewPos = '', reviewLevel = '', reviewActions = null;
 try { reviewSide = localStorage.getItem('reviewSide') || 'en'; } catch (e) {}
 
@@ -1497,6 +1496,7 @@ function reviewBack(w, side) {
 
 $('rv-collection').addEventListener('change', (e) => {
   reviewCollection = e.target.value;
+  if (reviewCollection) reviewDeck = '';   // picking a collection leaves the special decks
   loaders.review();
 });
 $('rv-pos').addEventListener('change', (e) => {
@@ -1515,16 +1515,6 @@ function updateOfflineLink() {
   if (reviewFull) query.set('complete', '1');
   $('rv-offline').href = '/api/deck' + (query.toString() ? '?' + query : '');
 }
-$('rv-size').addEventListener('change', (e) => {
-  reviewSize = e.target.value;
-  try { localStorage.setItem('reviewSize', reviewSize); } catch (err) {}
-  loaders.review();
-});
-$('rv-full').addEventListener('change', (e) => {
-  reviewFull = e.target.checked;
-  try { localStorage.setItem('reviewFull', reviewFull ? '1' : '0'); } catch (err) {}
-  loaders.review();
-});
 // Keys: space shows the answer, 1 and 2 act on the card, arrows flip through
 document.addEventListener('keydown', (e) => {
   if (!$('review').classList.contains('on') || !reviewActions) return;
@@ -1595,9 +1585,12 @@ function nextPause(w) {
 
 /* The summary on the collapsed panel: what the deck is showing right now. */
 const reviewSummary = () => {
-  const deck = $('rv-collection').selectedOptions[0];
+  const chosen = $('rv-collection').selectedOptions[0];
+  const deck = reviewDeck === 'favorites' ? '★ Favourites'
+             : reviewDeck === 'learned' ? '✓ Learned'
+             : chosen && chosen.value ? chosen.textContent : 'Study';
   const side = SIDES.find(([key]) => key === reviewSide);
-  return [deck ? deck.textContent : 'Deck', side ? side[1] : null,
+  return [deck, side ? side[1] : null,
           reviewPos ? posLabel(reviewPos) : null, reviewLevel || null].filter(Boolean).join(' · ');
 };
 const applyReviewPanel = setupFilterPanel('rv-panel', 'rv-ftoggle', reviewSummary);
@@ -1605,13 +1598,7 @@ const applyReviewPanel = setupFilterPanel('rv-panel', 'rv-ftoggle', reviewSummar
 /* One evening's deck. A thousand cards due is not a queue, it is a wall: the
    session is what turns it into something a person can finish. Kept per device,
    like the theme — a phone on the bus is not a laptop in the evening. */
-const SESSION_SIZES = [['10', '10'], ['20', '20'], ['30', '30'], ['50', '50'], ['0', 'All']];
-let reviewSize = '20', reviewFull = false;
-try {
-  const kept = localStorage.getItem('reviewSize');
-  if (kept !== null && SESSION_SIZES.some(([v]) => v === kept)) reviewSize = kept;
-  reviewFull = localStorage.getItem('reviewFull') === '1';
-} catch (e) { /* private mode: the defaults above stand */ }
+const reviewSize = '20', reviewFull = false;
 
 loaders.review = async () => {
   const stage = $('review-stage');
@@ -1621,24 +1608,29 @@ loaders.review = async () => {
     try { localStorage.setItem('reviewSide', value); } catch (err) {}
     loaders.review();
   });
-  // Besides the ordinary collections the list holds decks: due today, everything
-  // in study including what is put off, favourites, and learned
+  /* Favourites and Learned are decks, not collections: they answer "which
+     cards", where a collection answers "about what". They are tabs of their
+     own, and the dropdown below holds collections and nothing else. */
+  segment($('rv-deck'), [['', 'Study', meta.due || 0],
+                         ['favorites', '★ Favourites', meta.favorites || 0],
+                         ['learned', '✓ Learned', meta.learned || 0]],
+    reviewDeck, (value) => {
+      reviewDeck = value;
+      reviewCollection = '';          // a deck and a collection cannot both pick the cards
+      loaders.review();
+    });
   const keep = $('rv-collection').value;
   $('rv-collection').replaceChildren(
-    h('option', {value: ''}, `Due today (${meta.due || 0})`),
-    h('option', {value: 'study'}, `Everything in study (${meta.study || 0})`),
-    h('option', {value: 'favorites'}, `★ Favourites (${meta.favorites || 0})`),
-    h('option', {value: 'learned'}, `✓ Learned (${meta.learned || 0})`),
+    h('option', {value: ''}, 'All'),
     ...(meta.collections || []).map((c) => h('option', {value: String(c.id)}, `${c.name} (${c.words})`)));
-  const known = keep === 'favorites' || keep === 'learned' || keep === 'study'
-             || (meta.collections || []).some((c) => String(c.id) === keep);
-  $('rv-collection').value = known ? keep : '';
-  reviewCollection = $('rv-collection').value;
-  const browsing = reviewCollection === 'learned';   // learned cards are not graded, only sent back to study
+  $('rv-collection').value = (meta.collections || []).some((c) => String(c.id) === keep) ? keep : '';
+  reviewCollection = reviewDeck ? '' : $('rv-collection').value;
+  const scope = reviewDeck || reviewCollection;
+  const browsing = reviewDeck === 'learned';   // learned cards are not graded, only sent back to study
 
   // An old running server does not know these decks and quietly returns everything.
   // Better to say so than to show the wrong deck.
-  if (meta.favorites === undefined && (reviewCollection === 'favorites' || browsing)) {
+  if (meta.favorites === undefined && (reviewDeck === 'favorites' || browsing)) {
     reviewActions = null;
     return stage.replaceChildren(h('div', {class: 'card'},
       h('h3', null, 'Restart the app'),
@@ -1658,12 +1650,7 @@ loaders.review = async () => {
   $('rv-level').value = (meta.levels || []).includes(keepLevel) ? keepLevel : '';
   reviewLevel = $('rv-level').value;
 
-  $('rv-size').replaceChildren(...SESSION_SIZES.map(([value, label]) =>
-    h('option', {value, selected: value === reviewSize}, label)));
-  $('rv-full').checked = reviewFull;
   updateOfflineLink();
-  $('rv-full-note').textContent = meta.incomplete
-    ? `${meta.incomplete} have only a translation` : '';
   applyReviewPanel();   // the collapsed panel's summary has to show the fresh choice
 
   let cards = [], index = 0, done = 0, postponed = 0, dueTotal = null;
@@ -1692,7 +1679,7 @@ loaders.review = async () => {
   const sides = new Map();  // so that in Random mode the side stays put when you flip back
   try {
     const query = new URLSearchParams();
-    if (reviewCollection) query.set('collection', reviewCollection);
+    if (scope) query.set('collection', scope);
     if (reviewSize !== '0') query.set('size', reviewSize);
     if (reviewFull) query.set('complete', '1');
     const answer = await api('/api/review' + (query.toString() ? '?' + query : ''));
@@ -1725,8 +1712,8 @@ loaders.review = async () => {
     drawPostponed();
     if (!cards.length) {
       reviewActions = null;
-      const special = reviewCollection === 'favorites' ? 'favourites'
-                    : reviewCollection === 'learned' ? 'learned' : '';
+      const special = reviewDeck === 'favorites' ? 'favourites'
+                    : reviewDeck === 'learned' ? 'learned' : '';
       const moreWaiting = dueTotal != null && total && dueTotal > total ? dueTotal - total : 0;
       const title = total ? (browsing ? 'All of them are back in study'
                                       : moreWaiting ? 'Done for today' : 'All done!')
@@ -1738,9 +1725,8 @@ loaders.review = async () => {
       const text = total
         ? (summary ? summary + '.' : `Cards: ${total}.`)
           + (browsing || special ? ''
-             : moreWaiting ? ` ${moreWaiting} more are waiting — come back tomorrow,`
-                             + ' or pick a bigger session above.'
-             : ' Come back tomorrow, or switch to Everything in study.')
+             : moreWaiting ? ` ${moreWaiting} more are waiting — come back tomorrow.`
+             : ' Come back tomorrow.')
         : special === 'favourites'
           ? 'Tap the star on a card to collect the ones you want to come back to.'
           : special === 'learned'
@@ -1749,7 +1735,7 @@ loaders.review = async () => {
               ? `Everything is put off for now. ${waiting()} `
                 + (waiting() === 1 ? 'card' : 'cards')
                 + ' will come back on their own, or bring them back above.'
-              : (reviewCollection || reviewPos || reviewLevel
+              : (scope || reviewPos || reviewLevel
                   ? 'Nothing is due today with these filters.'
                   : 'Add words to your vocabulary and they will show up here.');
       return stage.replaceChildren(h('div', {class: 'card'},
@@ -1812,7 +1798,7 @@ loaders.review = async () => {
         h('span', {class: 'muted small'},
           `Card ${index + 1} of ${cards.length}` + (done ? ` · ${done} done` : '') +
           (postponed ? ` · ${postponed} put off` : '') +
-          ` · ${$('rv-collection').selectedOptions[0].textContent}` +
+          ` · ${reviewSummary().split(' · ')[0]}` +
           (reviewPos ? ` · ${posLabel(reviewPos)}` : '') +
           (reviewLevel ? ` · ${reviewLevel}` : '')),
         nav(1, 'Next →', 'Next card, without grading')),
@@ -1832,6 +1818,97 @@ loaders.review = async () => {
       helpTip(browsing));
   }
   show();
+};
+
+// ---------- Statistics ----------
+/* One page for the numbers, so that Review can be nothing but cards. What the
+   sidebar used to show in four lines lives here with the rest: what was done
+   today, the last eight weeks, the shape of the vocabulary, and this device. */
+const ST_DAY = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
+
+function stNumber(label, value, note) {
+  return h('div', {class: 'st-num'},
+    h('div', {class: 'st-n'}, String(value)),
+    h('div', {class: 'st-l'}, label),
+    note ? h('div', {class: 'st-note muted small'}, note) : null);
+}
+
+/* Eight weeks of activity as one row of bars. Drawn by hand rather than with a
+   chart library: it is forty-odd rectangles, and the page stays offline-safe. */
+function stChart(days) {
+  const top = Math.max(1, ...days.map((d) => d.learned + d.postponed + d.warmup));
+  const bars = days.map((d) => {
+    const total = d.learned + d.postponed + d.warmup;
+    const date = new Date(d.day + 'T00:00:00');
+    const title = total
+      ? `${d.day}: ${d.learned} learned, ${d.postponed} put off, ${d.warmup} in the warm-up`
+      : `${d.day}: nothing`;
+    const piece = (n, cls) => n
+      ? h('span', {class: 'st-part ' + cls, style: `height:${(n / top) * 100}%`}) : null;
+    return h('span', {class: 'st-bar' + (total ? '' : ' st-empty'), title},
+      h('span', {class: 'st-stack'},
+        piece(d.warmup, 'st-warm'), piece(d.postponed, 'st-off'), piece(d.learned, 'st-done')),
+      h('span', {class: 'st-tick'}, ST_DAY[date.getDay()]));
+  });
+  return h('div', {class: 'st-chart'},
+    h('div', {class: 'st-bars'}, ...bars),
+    h('div', {class: 'row st-key'},
+      h('span', null, h('i', {class: 'st-done'}), 'learned'),
+      h('span', null, h('i', {class: 'st-off'}), 'put off'),
+      h('span', null, h('i', {class: 'st-warm'}), 'warm-up'),
+      h('span', {class: 'muted small'}, `last ${days.length} days · busiest ${top}`)));
+}
+
+/** A labelled row of proportional bars: levels, parts of speech. */
+function stSplit(title, pairs) {
+  const top = Math.max(1, ...pairs.map(([, n]) => n));
+  return h('div', {class: 'card'},
+    h('h3', {class: 'sec'}, title),
+    h('div', {class: 'st-split'}, ...pairs.flatMap(([name, n]) => [
+      h('span', {class: 'st-split-l'}, name),
+      h('span', {class: 'st-split-bar'}, h('span', {style: `width:${(n / top) * 100}%`})),
+      h('span', {class: 'st-split-n'}, String(n))])));
+}
+
+loaders.stats = async () => {
+  const body = $('st-body');
+  if (!body.children.length) showSkeleton(body, 3);
+  try {
+    await refreshStats();
+    const data = await api('/api/progress');
+    $('st-error').hidden = true;
+    const shape = data.shape;
+    const added = shape.added.slice(-6).map((row) => [row.day, row.n]);
+
+    body.replaceChildren(
+      h('div', {class: 'card'}, h('div', {class: 'today', id: 'st-today'})),
+      h('div', {class: 'card'},
+        h('h3', {class: 'sec'}, 'The last eight weeks'),
+        stChart(data.days)),
+      h('div', {class: 'card'},
+        h('h3', {class: 'sec'}, 'The vocabulary'),
+        h('div', {class: 'st-nums'},
+          stNumber('cards in all', meta.words),
+          stNumber('still in study', meta.study),
+          stNumber('learned', meta.learned),
+          stNumber('due today', meta.due),
+          stNumber('put off', meta.postponed),
+          stNumber('favourites', meta.favorites),
+          stNumber('only a translation', meta.incomplete,
+                   meta.incomplete ? 'Fill them in on the Vocabulary page' : ''),
+          stNumber('lessons', meta.materials))),
+      stSplit('By level', Object.entries(shape.levels)),
+      stSplit('By part of speech', Object.entries(shape.parts)),
+      added.length ? stSplit('Cards added, by month', added) : null,
+      h('div', {class: 'card'},
+        h('h3', {class: 'sec'}, 'This device'),
+        h('div', {class: 'diag', id: 'st-device'})));
+    drawToday();
+    await drawDiagnostics();
+  } catch (err) {
+    showError($('st-error'), err);
+    body.replaceChildren();
+  }
 };
 
 // ---------- Irregular verbs ----------
@@ -2185,7 +2262,8 @@ keepStorage();
 /* Device check. On a phone there is no console to look into, so the few
    things that silently differ between devices are shown on request. */
 async function drawDiagnostics() {
-  const box = $('diag');
+  const box = $('st-device');
+  if (!box) return;
   const voices = safeVoices();
   const english = voices.filter((v) => (v.lang || '').toLowerCase().startsWith('en'));
   let cached = 0, savedAt = '', used = '';
@@ -2254,13 +2332,6 @@ function accentRow(english) {
   tellIfMissing();
   return h('div', {class: 'diag-row stack'}, h('span', {class: 'muted'}, 'Accent'), seg, note);
 }
-$('diag-toggle').onclick = async () => {
-  const box = $('diag');
-  const open = box.hidden;
-  $('diag-toggle').setAttribute('aria-expanded', open ? 'true' : 'false');
-  if (open) await drawDiagnostics();
-  box.hidden = !open;
-};
 
 // ---------- Start ----------
 // The address wins over browser storage: a link has to open what it names,

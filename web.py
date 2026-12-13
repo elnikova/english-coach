@@ -536,6 +536,12 @@ def stats(_=None):
     }
 
 
+def progress(_=None):
+    """Everything the statistics page draws, in one request."""
+    return {"days": db.activity_days(56), "shape": db.shape_of_vocabulary(),
+            "today": db.today_progress()}
+
+
 def quiz(params):
     try:
         return {"questions": build_quiz(db.list_words(), params.get("kind", "choice"))}
@@ -732,6 +738,8 @@ class Handler(BaseHTTPRequestHandler):
             return warmup()
         if path == "/api/irregulars":
             return irregular.listing()
+        if path == "/api/progress":
+            return progress()
         raise ApiError(404, "Not found")
 
     def _post(self, path, data):

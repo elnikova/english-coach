@@ -599,6 +599,23 @@ def test_api():
     server.shutdown()
 
 
+def test_alphabet_ignores_articles():
+    print("\nA, an and the do not decide where a card sits")
+    for term, uk in [("a bit", "трохи"), ("bite", "кусати"), ("the former", "перший із двох"),
+                     ("format", "формат"), ("an errand", "доручення")]:
+        db.add_word(card(term, translation_uk=uk))
+    order = [w["term"] for w in db.study_words()
+             if w["term"] in {"a bit", "bite", "the former", "format", "an errand"}]
+    check("the list reads past the article",
+          order == ["a bit", "bite", "an errand", "format", "the former"], str(order))
+    check("the key itself carries no article", db.normalize_term("the former") == "former")
+    check("and a one-word term is left alone", db.normalize_term("theme") == "theme")
+    for term in ("a bit", "bite", "the former", "format", "an errand"):
+        row = db.find_word(term)
+        if row:
+            db.delete_word(row["id"])
+
+
 def test_auth():
     print("\nPassword (COACH_TOKEN)")
     import importlib
@@ -1126,6 +1143,7 @@ def main():
         test_filler()
         test_import()
         test_one_list_of_levels()
+        test_alphabet_ignores_articles()
         test_auth()
         test_other_sites()
     finally:

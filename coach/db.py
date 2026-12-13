@@ -924,7 +924,7 @@ def study_words(limit: int | None = None, complete_only: bool = False) -> list[d
     sql = "SELECT w.* FROM words w WHERE w.learned = 0"
     if complete_only:
         sql += f" AND {COMPLETE}"
-    sql += " ORDER BY w.term COLLATE NOCASE"
+    sql += " ORDER BY w.term_key"
     params: tuple = ()
     if limit:
         sql += " LIMIT ?"
@@ -941,13 +941,13 @@ def favorite_words() -> list[dict]:
     """Favourite cards. The due date is ignored: this is a deck you open when
     you feel like it, not a queue for today."""
     rows = query("SELECT * FROM words WHERE favorite = 1 AND learned = 0"
-                 " ORDER BY term COLLATE NOCASE")
+                 " ORDER BY term_key")
     return _with_collections([_word(r) for r in rows])
 
 
 def learned_words() -> list[dict]:
     """Learned words — to look through and bring back into reviews if needed."""
-    rows = query("SELECT * FROM words WHERE learned = 1 ORDER BY term COLLATE NOCASE")
+    rows = query("SELECT * FROM words WHERE learned = 1 ORDER BY term_key")
     return _with_collections([_word(r) for r in rows])
 
 

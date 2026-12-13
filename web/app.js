@@ -841,8 +841,16 @@ function posGroup(w) {
 }
 const posLabel = (key) => (POS_GROUPS.find(([k]) => k === key) || [, 'Other'])[1];
 let allWords = [], wordPos = '', wordLetter = '';
+/* An article is not what a phrase is filed under: "a bit" belongs with B next
+   to "bite", "the former" with F. The server's term_key drops the article the
+   same way, so the two agree on where a card sits. */
+const sortName = (term) => {
+  const text = String(term || '').trim();
+  return text.replace(/^(a|an|the)\s+/i, '') || text;
+};
 const firstLetter = (w) => {
-  const c = w.term.trim()[0] ? w.term.trim()[0].toUpperCase() : '#';
+  const name = sortName(w.term);
+  const c = name[0] ? name[0].toUpperCase() : '#';
   return LETTERS.includes(c) ? c : '#';
 };
 const findWord = (term) => allWords.find((w) => w.term.toLowerCase() === String(term).toLowerCase());
@@ -1301,7 +1309,8 @@ loaders.words = async () => {
   await refreshStats(); fillFilters(); drawFill(null); pollFill();
   try {
     allWords = (await api('/api/words')).words;
-    allWords.sort((a, b) => a.term.localeCompare(b.term, 'en', {sensitivity: 'base'}));
+    allWords.sort((a, b) =>
+      sortName(a.term).localeCompare(sortName(b.term), 'en', {sensitivity: 'base'}));
     renderWords();
     if (!$('cat-panel').hidden) renderCategories();
   } catch (err) {

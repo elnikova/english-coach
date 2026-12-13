@@ -24,6 +24,7 @@
   <button data-view="review">Review <span class="badge" id="n-due" hidden></span></button>
   <button data-view="warmup">Warm-up <span class="badge" id="n-warmup" hidden></span></button>
   <button data-view="quiz">Quiz</button>
+  <button data-view="verbs">Irregulars</button>
   <button data-view="chat">Coach</button>
   <button data-view="assistant">Assistant</button>
   <div class="today" id="today-side" hidden></div>
@@ -231,6 +232,24 @@
   </section>
 
   <!-- Quiz -->
+  <!-- Irregular verbs -->
+  <section class="view" id="verbs">
+    <div class="row no-print" style="justify-content:space-between;margin-bottom:14px;gap:10px">
+      <div class="row" style="gap:8px">
+        <input id="iv-search" type="search" class="grow" placeholder="Find a verb"
+               aria-label="Find a verb" autocomplete="off">
+        <button class="btn sm" id="iv-mine" type="button" aria-pressed="false">In my vocabulary</button>
+      </div>
+      <div class="row" style="gap:8px">
+        <span class="muted small" id="iv-progress" role="status" aria-live="polite"></span>
+        <button class="btn sm" id="iv-practise" type="button" aria-pressed="false">Hide the forms</button>
+      </div>
+    </div>
+    <div class="seg" id="iv-groups" role="group" aria-label="Pattern"></div>
+    <div id="iv-list"></div>
+    <div class="error" id="iv-error" hidden></div>
+  </section>
+
   <section class="view" id="quiz"><div class="stage" id="quiz-stage"></div></section>
 
   <!-- Coach -->

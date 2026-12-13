@@ -17,7 +17,8 @@ const SHELL_PATHS = ['/', '/app.css', '/app.js', '/manifest.json'];
 // What is kept offline. /api/review is not cached on its own: the deck is
 // built from /api/words, or every filter would be a separate cache entry.
 const DATA_PATHS = ['/api/stats', '/api/words', '/api/collections',
-                    '/api/materials', '/api/categories', '/api/warmup'];
+                    '/api/materials', '/api/categories', '/api/warmup',
+                    '/api/irregulars'];
 
 /* Take a snapshot of the data now, rather than hoping the right tab gets
    opened before the laptop goes off. The review deck is built from the saved

@@ -344,6 +344,8 @@ const TITLES = {
   warmup: ['Warm-up', 'One sheet a day, built from your own cards. Nothing to choose from — '
                       + 'you write the answer yourself.'],
   quiz: ['Quiz', 'Quizzes are built from your vocabulary and use no model requests.'],
+  verbs: ['Irregular verbs', 'Grouped by what the forms do, not by the alphabet — '
+                             + 'put, cut and shut behave the same, so they sit together.'],
   chat: ['Coach', 'Write or speak in English — the coach replies and corrects your mistakes.'],
   assistant: ['Assistant', 'Describe a task in your own words. It checks the vocabulary first '
                            + 'and writes only after you confirm.'],
@@ -1831,6 +1833,158 @@ loaders.review = async () => {
   }
   show();
 };
+
+// ---------- Irregular verbs ----------
+/* These are usually printed alphabetically, which is the worst order to learn
+   them in: put, cut and shut behave identically and sit pages apart. The
+   server groups them by what the forms do, easiest group first. This draws
+   the groups, and can hide the two forms so they are typed instead of read. */
+let ivData = null, ivGroup = '', ivMine = false, ivPractise = false;
+const ivAnswers = new Map();        // base -> 'right' | 'wrong' | 'shown'
+
+/** A few verbs accept two forms (learnt / learned); either one is right. */
+const ivSame = (given, wanted) => {
+  const tidy = (s) => String(s).toLowerCase().replace(/[’']/g, "'").replace(/\s+/g, ' ').trim();
+  return wanted.split('/').map(tidy).filter(Boolean).includes(tidy(given));
+};
+
+const ivShown = () => (ivData ? ivData.groups.filter((g) => !ivGroup || g.key === ivGroup) : []);
+
+function ivMatches(verb, query) {
+  if (ivMine && !verb.known) return false;
+  if (!query) return true;
+  return [verb.base, verb.past, verb.participle, verb.uk]
+    .some((field) => field.toLowerCase().includes(query));
+}
+
+function ivDrawProgress() {
+  const box = $('iv-progress');
+  if (!ivPractise) {
+    box.textContent = ivData ? `${ivData.known} of ${ivData.total} are in your vocabulary` : '';
+    return;
+  }
+  let answered = 0, right = 0, looked = 0;
+  for (const state of ivAnswers.values()) {
+    answered++;
+    if (state === 'right') right++;
+    if (state === 'shown') looked++;
+  }
+  box.textContent = `${answered} of ${ivData.total} · ${right} right`
+    + (looked ? ` · ${looked} looked up` : '');
+}
+
+/** One verb. In practice mode the two forms become boxes to fill in. */
+function ivRow(verb) {
+  const row = h('div', {class: 'iv-row' + (verb.known ? ' iv-known' : '')});
+  const name = h('span', {class: 'iv-base'}, verb.base, ' ', speakButton(verb.base));
+  if (!ivPractise) {
+    row.append(name,
+      h('span', {class: 'iv-form'}, verb.past),
+      h('span', {class: 'iv-form'}, verb.participle),
+      h('span', {class: 'iv-uk'}, verb.uk));
+    if (verb.note) row.append(h('span', {class: 'iv-note'}, verb.note));
+    return row;
+  }
+
+  const past = h('input', {type: 'text', 'aria-label': `Past of ${verb.base}`, autocomplete: 'off',
+                           autocapitalize: 'none', spellcheck: 'false'});
+  const third = h('input', {type: 'text', 'aria-label': `Participle of ${verb.base}`,
+                            autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false'});
+  const verdict = h('span', {class: 'iv-verdict'});
+  const settle = (state) => {
+    ivAnswers.set(verb.base, state);
+    row.classList.remove('iv-right', 'iv-wrong', 'iv-looked');
+    row.classList.add(state === 'right' ? 'iv-right' : state === 'shown' ? 'iv-looked' : 'iv-wrong');
+    past.disabled = third.disabled = true;
+    verdict.replaceChildren(
+      state === 'right' ? '✓' : state === 'shown' ? `👁 ${verb.past} · ${verb.participle}`
+                                                  : `✗ ${verb.past} · ${verb.participle}`);
+    ivDrawProgress();
+  };
+  const check = () => {
+    if (ivAnswers.has(verb.base)) return;
+    if (!past.value.trim() || !third.value.trim()) return;   // still being filled in
+    settle(ivSame(past.value, verb.past) && ivSame(third.value, verb.participle)
+      ? 'right' : 'wrong');
+  };
+  for (const field of [past, third]) {
+    field.addEventListener('blur', check);
+    field.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      if (field === past) return third.focus();
+      check();
+    });
+  }
+  const give = h('button', {class: 'wu-eye', type: 'button', onclick: () => {
+    past.value = verb.past; third.value = verb.participle; settle('shown');
+  }}, 'Show');
+
+  row.append(name, past, third, h('span', {class: 'iv-uk'}, verb.uk), verdict, give);
+  const already = ivAnswers.get(verb.base);
+  if (already) {
+    past.value = verb.past; third.value = verb.participle;
+    if (already === 'wrong') { past.value = ''; third.value = ''; }
+    settle(already);
+  }
+  return row;
+}
+
+function ivDraw() {
+  const query = $('iv-search').value.trim().toLowerCase();
+  const counts = {};
+  let all = 0;
+  for (const group of ivData.groups) {
+    counts[group.key] = group.verbs.filter((v) => ivMatches(v, query)).length;
+    all += counts[group.key];
+  }
+  if (ivGroup && !counts[ivGroup]) ivGroup = '';
+  segment($('iv-groups'), [['', 'All', all],
+      ...ivData.groups.map((g) => [g.key, g.title, counts[g.key], !counts[g.key]])],
+    ivGroup, (value) => { ivGroup = value; ivDraw(); });
+
+  const blocks = [];
+  for (const group of ivShown()) {
+    const verbs = group.verbs.filter((v) => ivMatches(v, query));
+    if (!verbs.length) continue;
+    blocks.push(h('div', {class: 'card iv-group'},
+      h('h3', {class: 'sec'}, group.title),
+      h('p', {class: 'muted small', style: 'margin:2px 0 12px'}, group.note_uk),
+      h('div', {class: 'iv-table' + (ivPractise ? ' iv-practise' : '')},
+        ...verbs.map(ivRow))));
+  }
+  $('iv-list').replaceChildren(...(blocks.length ? blocks
+    : [h('div', {class: 'empty'}, ivMine
+        ? 'None of these verbs is in your vocabulary yet.'
+        : 'Nothing matches that.')]));
+  ivDrawProgress();
+}
+
+loaders.verbs = async () => {
+  if (ivData) return ivDraw();
+  showSkeleton($('iv-list'), 5);
+  try {
+    ivData = await api('/api/irregulars');
+    $("iv-error").hidden = true;
+    ivDraw();
+  } catch (err) { showError($('iv-error'), err); $('iv-list').replaceChildren(); }
+};
+
+$('iv-search').addEventListener('input', () => ivData && ivDraw());
+$('iv-mine').addEventListener('click', (e) => {
+  ivMine = !ivMine;
+  e.target.setAttribute('aria-pressed', String(ivMine));
+  e.target.classList.toggle('on', ivMine);
+  if (ivData) ivDraw();
+});
+$('iv-practise').addEventListener('click', (e) => {
+  ivPractise = !ivPractise;
+  e.target.setAttribute('aria-pressed', String(ivPractise));
+  e.target.classList.toggle('on', ivPractise);
+  e.target.textContent = ivPractise ? 'Show the forms' : 'Hide the forms';
+  if (!ivPractise) ivAnswers.clear();
+  if (ivData) ivDraw();
+});
 
 // ---------- Quiz ----------
 loaders.quiz = () => {

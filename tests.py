@@ -616,6 +616,52 @@ def test_alphabet_ignores_articles():
             db.delete_word(row["id"])
 
 
+def test_irregular_verbs():
+    print("\nIrregular verbs")
+    from coach import irregular
+    verbs = irregular.all_verbs()
+    check("there is a useful number of them", len(verbs) > 100, str(len(verbs)))
+    check("every verb has all five fields", all(len(v) == 5 for v in verbs))
+    check("nothing is left blank",
+          all(v[0] and v[1] and v[2] and v[3] for v in verbs),
+          str([v[0] for v in verbs if not (v[1] and v[2] and v[3])]))
+    bases = [v[0] for v in verbs]
+    check("no verb appears twice",
+          len(bases) == len(set(bases)),
+          str([b for b in bases if bases.count(b) > 1]))
+    groups = {key for key, _, _, _ in irregular.GROUPS}
+    check("the groups are the five patterns", len(groups) == 5, str(groups))
+    for _, title, note, rows in irregular.GROUPS:
+        check(f"“{title}” explains itself and is not empty", bool(note) and bool(rows))
+    # the pattern each group promises
+    same = dict((v[0], v) for _, _, _, rows in irregular.GROUPS[:1] for v in rows)
+    check("Nothing changes really does not change",
+          all(v[0] == v[1] == v[2] for v in same.values()),
+          str([k for k, v in same.items() if not v[0] == v[1] == v[2]]))
+    past_same = irregular.GROUPS[1][3]
+    # get is got — got in Britain and got — gotten in America: the card carries
+    # both, so compare the first form the way the practice check does
+    main = lambda form: form.split("/")[0].strip()
+    check("the second group has past and participle alike",
+          all(main(v[1]) == main(v[2]) for v in past_same),
+          str([v[0] for v in past_same if main(v[1]) != main(v[2])]))
+    base_same = irregular.GROUPS[2][3]
+    check("the third group comes back to the base",
+          all(v[0] == v[2] for v in base_same))
+
+    db.add_word(card("forgive", translation_uk="пробачати"))
+    listing = irregular.listing()
+    check("the listing counts every verb",
+          listing["total"] == len(verbs), str(listing["total"]))
+    found = [v for g in listing["groups"] for v in g["verbs"] if v["base"] == "forgive"]
+    check("a verb already in the vocabulary is marked", found and found[0]["known"], str(found))
+    not_mine = [v for g in listing["groups"] for v in g["verbs"] if v["base"] == "broadcast"]
+    check("one that is not is left unmarked", not_mine and not not_mine[0]["known"])
+    row = db.find_word("forgive")
+    if row:
+        db.delete_word(row["id"])
+
+
 def test_auth():
     print("\nPassword (COACH_TOKEN)")
     import importlib
@@ -1144,6 +1190,7 @@ def main():
         test_import()
         test_one_list_of_levels()
         test_alphabet_ignores_articles()
+        test_irregular_verbs()
         test_auth()
         test_other_sites()
     finally:

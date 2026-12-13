@@ -28,6 +28,7 @@ from coach.assistant import Assistant  # noqa: E402
 from coach.filler import filler  # noqa: E402
 from coach import deck  # noqa: E402
 from coach import drills  # noqa: E402
+from coach import irregular  # noqa: E402
 from coach.quiz import build_quiz  # noqa: E402
 from coach.tutor import LEVELS, build_card, build_lesson, categories, detect_kind  # noqa: E402
 
@@ -729,6 +730,8 @@ class Handler(BaseHTTPRequestHandler):
             return complete_state()
         if path == "/api/warmup":
             return warmup()
+        if path == "/api/irregulars":
+            return irregular.listing()
         raise ApiError(404, "Not found")
 
     def _post(self, path, data):

@@ -119,6 +119,58 @@
                white-space: normal; overflow: visible; }
   }
 
+/* Irregular verbs. One grid for the whole group, so the three forms line up
+   down the page and the eye can compare them — which is the only reason to
+   print them as a table at all. */
+.iv-group { padding-bottom: 6px; }
+  .iv-table { display: grid; grid-template-columns:
+                max-content max-content max-content minmax(0, 1fr); }
+  .iv-table.iv-practise { grid-template-columns:
+                max-content max-content max-content minmax(0, 1fr) max-content max-content; }
+  .iv-row { display: grid; grid-column: 1 / -1; gap: 10px; align-items: center;
+            grid-template-columns: subgrid; padding: 7px 2px;
+            border-top: 1px solid var(--line); }
+  .iv-row:first-child { border-top: 0; }
+  .iv-base { font-weight: 650; }
+  .iv-form { font-variant-numeric: tabular-nums; }
+  .iv-uk { color: var(--muted); font-size: 14px; }
+  /* A note belongs to the verb above it, so it sits under the row, not in a
+     column of its own: one in ten verbs has one and an empty column is worse. */
+  .iv-note { grid-column: 1 / -1; color: var(--muted); font-size: 12.5px;
+             padding-left: 2px; margin-top: -2px; }
+  /* Already a card in the vocabulary: a dot, not a word — the row is narrow */
+  .iv-known .iv-base::before { content: '•'; color: var(--accent, #7c5cff);
+                               margin-right: 6px; }
+  .iv-table input[type=text] { width: 7em; min-width: 72px; padding: 5px 9px;
+                               min-height: 38px; border-radius: 9px; }
+  .iv-table input:disabled { opacity: 1; background: transparent; border-style: dashed; }
+  .iv-verdict { font-weight: 700; font-size: 13px; white-space: nowrap; }
+  .iv-right .iv-verdict { color: #1f9d5b; }
+  .iv-wrong .iv-verdict { color: var(--danger, #e5484d); }
+  .iv-looked .iv-verdict { color: var(--muted); font-weight: 600; }
+  .iv-wrong input { border-color: var(--danger, #e5484d); }
+  .iv-row .wu-eye { justify-self: end; }
+  /* Narrow screens cannot hold four columns, and a browser without subgrid
+     would stack every cell. Both fall back to the same flow: the three forms
+     read as one line, go — went — gone, with the translation under them. */
+  @media (max-width: 720px) {
+    .iv-table, .iv-table.iv-practise { display: block; }
+    .iv-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+    .iv-form::before { content: '— '; color: var(--muted); }
+    .iv-uk { order: 10; flex: 1 1 100%; }
+    .iv-note { order: 20; flex: 1 1 100%; }
+    .iv-verdict, .iv-row .wu-eye { order: 5; margin-left: auto; }
+    .iv-table input[type=text] { width: 6em; min-width: 66px; }
+  }
+  @supports not (grid-template-columns: subgrid) {
+    .iv-table, .iv-table.iv-practise { display: block; }
+    .iv-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+    .iv-form::before { content: '— '; color: var(--muted); }
+    .iv-uk { order: 10; flex: 1 1 100%; }
+    .iv-note { order: 20; flex: 1 1 100%; }
+    .iv-verdict, .iv-row .wu-eye { order: 5; margin-left: auto; }
+  }
+
   .diag-row { display: flex; justify-content: space-between; align-items: center;
               gap: 14px; padding: 3px 0; }
   .seg.sm button { padding: 3px 10px; font-size: 12px; }

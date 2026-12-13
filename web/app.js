@@ -1511,8 +1511,8 @@ $('rv-level').addEventListener('change', (e) => {
    each time the filters change, so what is saved is what was chosen. */
 function updateOfflineLink() {
   const query = new URLSearchParams();
-  if (reviewCollection) query.set('collection', reviewCollection);
-  if (reviewFull) query.set('complete', '1');
+  const scope = reviewDeck || reviewCollection;
+  if (scope) query.set('collection', scope);
   $('rv-offline').href = '/api/deck' + (query.toString() ? '?' + query : '');
 }
 // Keys: space shows the answer, 1 and 2 act on the card, arrows flip through
@@ -1598,8 +1598,6 @@ const applyReviewPanel = setupFilterPanel('rv-panel', 'rv-ftoggle', reviewSummar
 /* One evening's deck. A thousand cards due is not a queue, it is a wall: the
    session is what turns it into something a person can finish. Kept per device,
    like the theme — a phone on the bus is not a laptop in the evening. */
-const reviewSize = '20', reviewFull = false;
-
 loaders.review = async () => {
   const stage = $('review-stage');
   reviewActions = null;
@@ -1680,8 +1678,6 @@ loaders.review = async () => {
   try {
     const query = new URLSearchParams();
     if (scope) query.set('collection', scope);
-    if (reviewSize !== '0') query.set('size', reviewSize);
-    if (reviewFull) query.set('complete', '1');
     const answer = await api('/api/review' + (query.toString() ? '?' + query : ''));
     dueTotal = answer.due_total;
     cards = answer.words
@@ -1714,9 +1710,7 @@ loaders.review = async () => {
       reviewActions = null;
       const special = reviewDeck === 'favorites' ? 'favourites'
                     : reviewDeck === 'learned' ? 'learned' : '';
-      const moreWaiting = dueTotal != null && total && dueTotal > total ? dueTotal - total : 0;
-      const title = total ? (browsing ? 'All of them are back in study'
-                                      : moreWaiting ? 'Done for today' : 'All done!')
+      const title = total ? (browsing ? 'All of them are back in study' : 'All done!')
                           : special === 'favourites' ? 'No favourites yet'
                           : special === 'learned' ? 'Nothing learned yet'
                           : 'Nothing to review';
@@ -1724,9 +1718,7 @@ loaders.review = async () => {
         .filter(Boolean).join(', ');
       const text = total
         ? (summary ? summary + '.' : `Cards: ${total}.`)
-          + (browsing || special ? ''
-             : moreWaiting ? ` ${moreWaiting} more are waiting — come back tomorrow.`
-             : ' Come back tomorrow.')
+          + (browsing || special ? '' : ' Come back tomorrow.')
         : special === 'favourites'
           ? 'Tap the star on a card to collect the ones you want to come back to.'
           : special === 'learned'

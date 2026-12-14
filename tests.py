@@ -699,41 +699,83 @@ def test_book_exercises():
           book._mask("A lover of art.", "love") == "A lover of art.",
           book._mask("A lover of art.", "love"))
 
+    # the book's own exercises, which no card can produce
+    book.seed()
+    stored = db.query("SELECT kind, COUNT(*) n FROM book_exercises GROUP BY kind")
+    kinds = {row["kind"]: row["n"] for row in stored}
+    check("the book's own exercises are in the database", sum(kinds.values()) > 150,
+          str(kinds))
+    check("all three kinds are there",
+          set(kinds) == {"choose", "pick2", "puzzle"}, str(set(kinds)))
+    bad = []
+    for row in db.query("SELECT unit, kind, prompt, options, answer FROM book_exercises"):
+        options = json.loads(row["options"] or "[]")
+        if row["kind"] == "choose" and row["answer"] not in options:
+            bad.append((row["unit"], row["prompt"]))
+        if row["kind"] == "pick2":
+            pair = json.loads(row["answer"])
+            if len(pair) != 2 or any(word not in options for word in pair):
+                bad.append((row["unit"], str(options)))
+        if row["kind"] == "puzzle" and "**" not in row["prompt"]:
+            bad.append((row["unit"], row["prompt"]))
+    check("every answer is one of its own options, every clue is marked",
+          not bad, str(bad[:3]))
+    units = {row["unit"] for row in db.query("SELECT DISTINCT unit FROM book_exercises")}
+    check("the exercises belong to real units", units <= set(book.BY_UNIT), str(units))
+
     first = card("appletree", translation_uk="яблуня", definition_en="An appletree grows apples.",
-                 examples=[{"en": "The appletree is tall.", "uk": ""}])
+                 examples=[{"en": "The appletree is tall.", "uk": "Яблуня висока."}])
     db.add_word(first)
     saved = book.UNITS[0]
     try:
         book.UNITS[0] = (1, ["appletree"])
         book.BY_UNIT[1] = ["appletree"]
         book.TERMS["appletree"] = 1
+        db.execute("DELETE FROM book_answers WHERE unit = 1")
         unit = book.unit(1)
         check("the unit offers its words as a bank", unit["bank"] == ["appletree"])
         check("the gap comes from the card's own sentence",
               unit["gap"][0]["prompt"] == "The ____ is tall.", str(unit["gap"]))
         check("the clue comes from the card's own definition",
               unit["clue"][0]["prompt"] == "An ____ grows apples.", str(unit["clue"]))
-        check("the answer travels with the exercise", unit["gap"][0]["answer"] == "appletree")
-        check("the translation is there to show afterwards",
-              unit["clue"][0]["uk"] == "яблуня")
+        check("the sentence's translation travels with the gap",
+              unit["gap"][0]["sentence_uk"] == "Яблуня висока.")
+        check("nothing is answered yet", unit["gap"][0]["given"] is None)
 
-        # scores
-        book.save_score(1, "gap", 7, 10)
-        check("a score is kept", book.scores(1)["gap"]["score"] == 7)
-        book.save_score(1, "gap", 4, 10)
-        check("a worse run does not replace the best",
-              book.scores(1)["gap"]["score"] == 7, str(book.scores(1)))
-        book.save_score(1, "gap", 9, 10)
-        check("a better run does", book.scores(1)["gap"]["score"] == 9)
+        item = unit["gap"][0]["id"]
+        book.save_answer(1, "gap", item, "appletree", "right")
+        again = book.unit(1)
+        check("the answer is still there on the next visit",
+              again["gap"][0]["given"]["state"] == "right", str(again["gap"][0]["given"]))
+        check("what was typed is kept too",
+              again["gap"][0]["given"]["typed"] == "appletree")
+        check("the tally counts it",
+              again["progress"]["gap"] == {"total": 1, "answered": 1, "right": 1, "shown": 0},
+              str(again["progress"]["gap"]))
+        book.save_answer(1, "gap", item, "appletre", "wrong")
+        check("answering again replaces the answer, it does not add one",
+              book.progress(1)["gap"] == {"total": 1, "answered": 1, "right": 0, "shown": 0},
+              str(book.progress(1)["gap"]))
+        check("one row a drill item", db.query(
+            "SELECT COUNT(*) n FROM book_answers WHERE item = ?", (item,))[0]["n"] == 1)
+        book.clear(1, "gap")
+        check("Start over empties that drill", book.progress(1)["gap"]["answered"] == 0)
+
         listing = book.listing()
-        check("the listing carries the best score",
-              listing["units"][0]["gap"] == (9, 10), str(listing["units"][0]))
+        check("the listing counts the stored exercises too",
+              listing["exercises"] == sum(kinds.values()), str(listing["exercises"]))
         failed = False
         try:
-            book.save_score(1, "crossword", 1, 1)
+            book.save_answer(1, "crossword", "x1", "", "right")
         except ValueError:
             failed = True
         check("an unknown drill is refused", failed)
+        failed = False
+        try:
+            book.save_answer(1, "gap", "x1", "", "maybe")
+        except ValueError:
+            failed = True
+        check("an unknown verdict is refused", failed)
         failed = False
         try:
             book.unit(99)
@@ -744,7 +786,7 @@ def test_book_exercises():
         book.UNITS[0] = saved
         book.BY_UNIT[1] = saved[1]
         book.TERMS.pop("appletree", None)
-        db.execute("DELETE FROM book_scores WHERE unit = 1")
+        db.execute("DELETE FROM book_answers WHERE unit = 1")
         row = db.find_word("appletree")
         if row:
             db.delete_word(row["id"])
@@ -765,6 +807,37 @@ def test_book_exercises():
         row = db.find_word("the appleseed")
         if row:
             db.delete_word(row["id"])
+
+
+def test_book_translations():
+    """Runs against whichever database is in use. On a fresh one the book is not
+    there and there is nothing to check; on hers it must be complete."""
+    print("\nBook examples")
+    from coach import book
+    cards = book._cards()
+    # A test database holds a handful of made-up words, a few of which may share
+    # a name with the book's. The book is either imported or it is not.
+    if len(cards) < len(book.TERMS) // 2:
+        check("this database does not hold the book, so there is nothing to check", True)
+        return
+    check("every book word has a card", len(cards) == len(book.TERMS),
+          f"{len(cards)} of {len(book.TERMS)}")
+    no_translation, no_example, no_sound = [], [], []
+    for term, card_row in cards.items():
+        examples = json.loads(card_row["examples"] or "[]")
+        english = [e for e in examples if (e.get("en") or "").strip()]
+        if not english:
+            no_example.append(term)
+        for e in english:
+            if not (e.get("uk") or "").strip():
+                no_translation.append(term)
+        if not (card_row["transcription"] or "").strip():
+            no_sound.append(term)
+    check("every book word has an example", not no_example, str(no_example[:5]))
+    check("every book example is translated", not no_translation,
+          str(no_translation[:5]))
+    check("every book word has a transcription", not no_sound, str(no_sound[:5]))
+
 
 def test_statistics_page():
     print("\nStatistics")
@@ -1314,6 +1387,7 @@ def main():
         test_alphabet_ignores_articles()
         test_irregular_verbs()
         test_book_exercises()
+        test_book_translations()
         test_statistics_page()
         test_auth()
         test_other_sites()

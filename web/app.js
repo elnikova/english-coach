@@ -348,8 +348,8 @@ const TITLES = {
   verbs: ['Irregular verbs', 'Grouped by what the forms do, not by the alphabet — '
                              + 'put, cut and shut behave the same, so they sit together.'],
   book: ['Exercises', '4000 Essential English Words, Book 1 — thirty units of twenty words. '
-                      + 'Both exercises are built from your own cards, so an edited card '
-                      + 'changes the exercise with it.'],
+                      + 'Two drills come from your own cards and change when you edit them; '
+                      + 'the other three are the book\u2019s own. Every answer is kept.'],
   chat: ['Coach', 'Write or speak in English — the coach replies and corrects your mistakes.'],
   assistant: ['Assistant', 'Describe a task in your own words. It checks the vocabulary first '
                            + 'and writes only after you confirm.'],
@@ -2059,172 +2059,242 @@ $('iv-practise').addEventListener('click', (e) => {
 });
 
 // ---------- Book exercises ----------
-/* 4000 Essential English Words, Book 1: thirty units of twenty words. The
-   server builds both drills out of her own cards, so the sentence and the clue
-   are the ones she sees on the card. Everything is typed; the book's crossword
-   grid is gone, the clues stay. */
-let bkUnits = null, bkUnit = null, bkDrill = 'gap', bkSaved = false;
-const bkAnswers = new Map();        // item id -> 'right' | 'wrong' | 'shown'
+/* 4000 Essential English Words, Book 1: thirty units of twenty words.
 
-/** Accept the word however she capitalises it, and accept a form of it. */
+   Two drills are built from her own cards, so an edited card changes the
+   exercise with it. Three more are the book's own — a choice between
+   sentences, a pair to spot, a clue to answer — which no card can produce,
+   so those are stored as they were read off the page.
+
+   Every answer is kept. Closing the tab, or coming back next week, leaves the
+   sheet exactly as she left it; Start over empties one drill. */
+let bkUnits = null, bkUnit = null, bkDrill = 'gap';
+const BK_DRILLS = {
+  gap: ['Fill the gap', 'The word is cut out of the sentence on its card.'],
+  clue: ['Name the word', 'The English definition, with the word itself hidden.'],
+  choose: ['Choose', 'Which one makes sense — the book’s own exercise.'],
+  pick2: ['Find the pair', 'Two of the four go together — the book says which way.'],
+  puzzle: ['Puzzle clue', 'Replace the words in bold with one word.'],
+};
+
 const bkSame = (given, wanted) => {
   const tidy = (s) => String(s).toLowerCase().replace(/[’']/g, "'").replace(/\s+/g, ' ').trim();
   return tidy(given) === tidy(wanted);
 };
 
 const bkItems = () => (bkUnit ? bkUnit[bkDrill] || [] : []);
-
-function bkTally() {
-  let answered = 0, right = 0, looked = 0;
-  for (const [id, state] of bkAnswers) {
-    if (!bkItems().some((i) => i.id === id)) continue;
-    answered++;
-    if (state === 'right') right++;
-    if (state === 'shown') looked++;
-  }
-  return {answered, right, looked};
-}
+const bkCount = (kind) => (bkUnit && bkUnit.progress[kind]) || {total: 0, answered: 0, right: 0};
 
 function bkDrawProgress() {
   if (!bkUnit) {
-    const done = bkUnits ? bkUnits.units.filter((u) => u.gap && u.clue).length : 0;
+    const started = bkUnits
+      ? bkUnits.units.filter((u) => Object.values(u.drills).some((d) => d.answered)).length : 0;
     $('bk-progress').textContent = bkUnits
       ? `${bkUnits.have} of ${bkUnits.words} words are in your vocabulary`
-        + (done ? ` · ${done} of 30 units finished` : '') : '';
+        + ` · ${bkUnits.exercises} exercises from the book`
+        + (started ? ` · ${started} of 30 units started` : '') : '';
     return;
   }
-  const {answered, right, looked} = bkTally();
-  const total = bkItems().length;
+  const {total, answered, right} = bkCount(bkDrill);
+  const shown = bkCount(bkDrill).shown || 0;
   $('bk-progress').textContent = answered
-    ? `${answered} of ${total} · ${right} right` + (looked ? ` · ${looked} looked up` : '')
+    ? `${answered} of ${total} · ${right} right` + (shown ? ` · ${shown} looked up` : '')
     : `${total} to go`;
 }
 
-/** Saved once the whole drill is answered, so the unit list shows the best run. */
-async function bkMaybeSave() {
-  const {answered, right} = bkTally();
-  const total = bkItems().length;
-  if (bkSaved || !total || answered < total) return;
-  bkSaved = true;
+/** Record one answer. The tally comes back from the server, so the numbers on
+    the page and the numbers in the database can never drift apart. */
+async function bkKeep(item, state, typed) {
+  item.given = {typed, state};
   try {
-    const res = await api('/api/book/score', 'POST',
-      {unit: bkUnit.unit, kind: bkDrill, score: right, total});
-    bkUnit.scores = res.scores;
+    const res = await api('/api/book/answer',
+      {body: {unit: bkUnit.unit, kind: bkDrill, item: item.id, typed, state}});
+    bkUnit.progress = res.progress;
     const row = bkUnits && bkUnits.units.find((u) => u.unit === bkUnit.unit);
-    if (row) row[bkDrill] = [Math.max(right, (row[bkDrill] || [0])[0]), total];
-    bkDrawDrills();
+    if (row && row.drills[bkDrill]) Object.assign(row.drills[bkDrill], res.progress[bkDrill]);
+    $('bk-error').hidden = true;
   } catch (err) { showError($('bk-error'), err); }
+  bkDrawProgress();
+  bkDrawDrills();
 }
 
-/** One exercise: the sentence or the clue, a box to type in, and a verdict. */
-function bkRow(item) {
+const bkVerdict = (state, answer) => (state === 'right' ? '✓'
+  : h('span', {}, state === 'shown' ? '👁 ' : '✗ ', h('b', {}, answer), ' ',
+      speakButton(String(answer).replace(/\*\*/g, ''))));
+
+/** The sentence of a puzzle clue, with the part to replace in bold. */
+function bkBold(text) {
+  const out = [];
+  for (const [i, piece] of String(text).split('**').entries()) {
+    out.push(i % 2 ? h('b', {}, piece) : piece);
+  }
+  return out;
+}
+
+/** An exercise answered by typing: the gap, the definition, the puzzle clue. */
+function bkTyped(item) {
   const row = h('div', {class: 'bk-row'});
-  const prompt = h('p', {class: 'bk-prompt'}, item.prompt);
-  const box = h('input', {type: 'text', class: 'bk-input', autocomplete: 'off',
-                          autocapitalize: 'none', spellcheck: 'false',
-                          'aria-label': 'The word that fits'});
+  const prompt = h('p', {class: 'bk-prompt'},
+    ...(bkDrill === 'puzzle' ? bkBold(item.prompt) : [item.prompt]));
+  const box = h('input', {type: 'text', autocomplete: 'off', autocapitalize: 'none',
+                          spellcheck: 'false', 'aria-label': 'The word that fits'});
   const verdict = h('span', {class: 'bk-verdict'});
   const uk = h('span', {class: 'bk-uk'});
+  const give = h('button', {class: 'wu-eye', type: 'button', onclick: () => {
+    box.value = item.answer; settle('shown', item.answer);
+  }}, 'Show');
 
-  const settle = (state) => {
-    bkAnswers.set(item.id, state);
+  function settle(state, typed) {
     row.classList.remove('bk-right', 'bk-wrong', 'bk-looked');
     row.classList.add(state === 'right' ? 'bk-right' : state === 'shown' ? 'bk-looked' : 'bk-wrong');
     box.disabled = true;
-    verdict.replaceChildren(state === 'right' ? '✓'
-      : h('span', {}, state === 'shown' ? '👁 ' : '✗ ',
-          h('b', {}, item.answer), ' ', speakButton(item.answer)));
-    uk.textContent = item.uk || '';
-    give.hidden = true;                       // nothing left to show
-    bkMarkBank(item.answer, state === 'right');
-    bkDrawProgress();
-    bkMaybeSave();
-  };
+    give.hidden = true;
+    verdict.replaceChildren(bkVerdict(state, item.answer));
+    uk.textContent = item.uk || item.sentence_uk || '';
+    if (!item.given || item.given.state !== state || item.given.typed !== typed) {
+      bkKeep(item, state, typed);
+    }
+    if (bkDrill === 'gap' && state === 'right') bkMarkBank(item.answer);
+  }
   const check = () => {
-    if (bkAnswers.has(item.id) || !box.value.trim()) return;
-    settle(bkSame(box.value, item.answer) ? 'right' : 'wrong');
+    if (item.given || !box.value.trim()) return;
+    settle(bkSame(box.value, item.answer) ? 'right' : 'wrong', box.value.trim());
   };
   box.addEventListener('blur', check);
   box.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter') return;
     e.preventDefault();
     check();
-    const boxes = [...$('bk-list').querySelectorAll('.bk-input:not([disabled])')];
-    if (boxes.length) boxes[0].focus();
+    const next = $('bk-list').querySelector('.bk-answer input:not([disabled])');
+    if (next) next.focus();
   });
-  const give = h('button', {class: 'wu-eye', type: 'button', onclick: () => {
-    box.value = item.answer; settle('shown');
-  }}, 'Show');
 
   row.append(prompt, h('div', {class: 'bk-answer'}, box, verdict, uk, give));
-  const already = bkAnswers.get(item.id);
-  if (already) {
-    if (already !== 'wrong') box.value = item.answer;
-    settle(already);
+  if (item.given) {
+    box.value = item.given.state === 'wrong' ? item.given.typed : item.answer;
+    settle(item.given.state, item.given.typed);
+  }
+  return row;
+}
+
+/** An exercise answered by picking: one of the options, or two of them. */
+function bkPicked(item) {
+  const two = bkDrill === 'pick2';
+  const row = h('div', {class: 'bk-row'});
+  const chosen = new Set();
+  const buttons = [];
+  const verdict = h('span', {class: 'bk-verdict'});
+  const answers = two ? item.answer : [item.answer];
+
+  function settle(state, typed) {
+    row.classList.remove('bk-right', 'bk-wrong', 'bk-looked');
+    row.classList.add(state === 'right' ? 'bk-right' : state === 'shown' ? 'bk-looked' : 'bk-wrong');
+    for (const button of buttons) {
+      button.disabled = true;
+      button.classList.remove('on');     // the mark for "picked" would fight the verdict
+      if (answers.includes(button.dataset.value)) button.classList.add('bk-correct');
+      else if (chosen.has(button.dataset.value)) button.classList.add('bk-chosen');
+    }
+    verdict.replaceChildren(state === 'right' ? '✓'
+      : h('span', {}, '✗ ', h('b', {}, answers.join(two ? ' · ' : ''))));
+    if (!item.given || item.given.state !== state) bkKeep(item, state, typed);
+  }
+  const pick = (value) => {
+    if (item.given) return;
+    if (two) {
+      chosen.has(value) ? chosen.delete(value) : chosen.add(value);
+      for (const button of buttons) {
+        button.classList.toggle('on', chosen.has(button.dataset.value));
+      }
+      if (chosen.size < 2) return;
+    } else {
+      chosen.clear();
+      chosen.add(value);
+    }
+    const typed = [...chosen].join(', ');
+    const right = chosen.size === answers.length
+      && answers.every((a) => [...chosen].some((c) => bkSame(c, a)));
+    settle(right ? 'right' : 'wrong', typed);
+  };
+  for (const option of item.options) {
+    const button = h('button', {type: 'button', class: 'bk-option', 'data-value': option,
+                                onclick: () => pick(option)}, option);
+    buttons.push(button);
+  }
+  if (item.prompt) row.append(h('p', {class: 'bk-prompt'}, item.prompt));
+  row.append(h('div', {class: 'bk-options' + (two ? ' bk-two' : '')}, ...buttons),
+    h('div', {class: 'bk-answer'}, verdict));
+  if (item.given) {
+    for (const value of (item.given.typed || '').split(', ')) {
+      if (value) chosen.add(value);
+    }
+    settle(item.given.state, item.given.typed);
   }
   return row;
 }
 
 /** Cross a word off the bank the moment it is placed, so the choice narrows. */
-function bkMarkBank(word, placed) {
-  if (!placed) return;
+function bkMarkBank(word) {
   for (const chip of $('bk-list').querySelectorAll('.bk-word')) {
     if (chip.textContent === word) chip.classList.add('bk-used');
   }
 }
 
-const bkLabel = (score) => (score ? ` ${score[0]}/${score[1]}` : '');
-
 function bkDrawDrills() {
-  const scores = (bkUnit && bkUnit.scores) || {};
-  segment($('bk-drills'), [
-    ['gap', 'Fill the gap' + bkLabel(scores.gap && [scores.gap.score, scores.gap.total]),
-     bkUnit ? bkUnit.gap.length : 0],
-    ['clue', 'Name the word' + bkLabel(scores.clue && [scores.clue.score, scores.clue.total]),
-     bkUnit ? bkUnit.clue.length : 0]],
-  bkDrill, (value) => { bkDrill = value; bkSaved = false; bkDrawUnit(); });
+  const have = Object.keys(BK_DRILLS).filter((k) => bkUnit && (bkUnit[k] || []).length);
+  if (!have.includes(bkDrill)) bkDrill = have[0] || 'gap';
+  segment($('bk-drills'), have.map((kind) => {
+    const {total, answered, right} = bkCount(kind);
+    const label = BK_DRILLS[kind][0] + (answered ? ` ${right}/${answered}` : '');
+    return [kind, label, total];
+  }), bkDrill, (value) => { bkDrill = value; bkDrawUnit(); });
 }
 
-/** The thirty units, with how much of each is in her vocabulary and learned. */
+/** The thirty units, with how much of each is known and how far it is answered. */
 function bkDrawUnits() {
   $('bk-back').hidden = true;
   $('bk-drills').hidden = true;
+  $('bk-reset').hidden = true;
   $('bk-where').textContent = '';
   const cards = bkUnits.units.map((u) => {
-    const bars = h('div', {class: 'bk-bar'},
-      h('i', {style: `width:${Math.round(100 * u.learned / Math.max(u.words, 1))}%`}));
-    const marks = [];
-    if (u.gap) marks.push(h('span', {class: 'bk-mark'}, 'Gaps ' + u.gap[0] + '/' + u.gap[1]));
-    if (u.clue) marks.push(h('span', {class: 'bk-mark'}, 'Words ' + u.clue[0] + '/' + u.clue[1]));
-    return h('button', {class: 'bk-unit' + (u.gap && u.clue ? ' bk-done' : ''), type: 'button',
-                        onclick: () => bkOpen(u.unit)},
+    const answered = Object.values(u.drills).reduce((n, d) => n + d.answered, 0);
+    const total = Object.values(u.drills).reduce((n, d) => n + d.total, 0);
+    const marks = Object.entries(u.drills).filter(([, d]) => d.answered).map(([kind, d]) =>
+      h('span', {class: 'bk-mark'}, `${BK_DRILLS[kind][0]} ${d.right}/${d.answered}`));
+    return h('button', {class: 'bk-unit' + (total && answered >= total ? ' bk-done' : ''),
+                        type: 'button', onclick: () => bkOpen(u.unit)},
       h('b', {}, 'Unit ' + u.unit),
       h('span', {class: 'muted small'}, `${u.learned} of ${u.words} learned`),
-      bars,
+      h('div', {class: 'bk-bar'},
+        h('i', {style: `width:${Math.round(100 * u.learned / Math.max(u.words, 1))}%`})),
+      h('span', {class: 'muted small'}, `${answered} of ${total} exercises done`),
       marks.length ? h('div', {class: 'bk-marks'}, ...marks) : null);
   });
   $('bk-list').replaceChildren(h('div', {class: 'bk-units'}, ...cards));
   bkDrawProgress();
 }
 
-/** One unit: the word bank, then the exercises. */
+/** One unit: the word bank where it helps, then the exercises. */
 function bkDrawUnit() {
   $('bk-back').hidden = false;
   $('bk-drills').hidden = false;
+  $('bk-reset').hidden = !bkCount(bkDrill).answered;
   $('bk-where').textContent = `Unit ${bkUnit.unit}`;
   bkDrawDrills();
   const blocks = [];
+  const items = bkItems();
+  blocks.push(h('p', {class: 'muted small bk-hint'}, BK_DRILLS[bkDrill][1]));
   if (bkDrill === 'gap' && bkUnit.bank.length) {
     blocks.push(h('div', {class: 'card bk-bank'},
       h('h3', {class: 'sec'}, 'Word bank'),
       h('div', {class: 'bk-words'},
         ...bkUnit.bank.map((w) => h('span', {class: 'bk-word'
-          + (bkItems().some((i) => i.answer === w && bkAnswers.get(i.id) === 'right')
+          + (items.some((i) => i.answer === w && i.given && i.given.state === 'right')
              ? ' bk-used' : '')}, w)))));
   }
-  const items = bkItems();
+  const draw = (bkDrill === 'choose' || bkDrill === 'pick2') ? bkPicked : bkTyped;
   blocks.push(items.length
-    ? h('div', {class: 'card'}, h('div', {class: 'bk-rows'}, ...items.map(bkRow)))
+    ? h('div', {class: 'card'}, h('div', {class: 'bk-rows'}, ...items.map(draw)))
     : h('div', {class: 'empty'}, 'Nothing to practise in this unit yet.'));
   if (bkUnit.missing.length) {
     blocks.push(h('p', {class: 'muted small'},
@@ -2238,8 +2308,6 @@ async function bkOpen(number) {
   showSkeleton($('bk-list'), 6);
   try {
     bkUnit = await api('/api/book?unit=' + number);
-    bkAnswers.clear();
-    bkSaved = false;
     $('bk-error').hidden = true;
     bkDrawUnit();
   } catch (err) { showError($('bk-error'), err); $('bk-list').replaceChildren(); }
@@ -2258,8 +2326,19 @@ loaders.book = async () => {
 
 $('bk-back').addEventListener('click', () => {
   bkUnit = null;
-  bkAnswers.clear();
+  bkUnits = null;                      // the tallies changed while she was inside
   loaders.book();
+});
+
+$('bk-reset').addEventListener('click', async () => {
+  if (!bkUnit) return;
+  try {
+    const res = await api('/api/book/clear', {body: {unit: bkUnit.unit, kind: bkDrill}});
+    bkUnit.progress = res.progress;
+    for (const item of bkItems()) item.given = null;
+    bkUnits = null;
+    bkDrawUnit();
+  } catch (err) { showError($('bk-error'), err); }
 });
 
 // ---------- Quiz ----------

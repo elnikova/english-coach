@@ -467,23 +467,37 @@ def warmup_new(_=None):
     return _warmup_today(fresh=True)
 
 
-def book_score(data):
-    """Store the result of one drill. The app has already checked each answer
-    against the card; this only keeps the tally."""
+def book_answer(data):
+    """Keep one answer to one exercise. The app checks it against the answer it
+    was given with the exercise; this is the copy that survives the tab closing."""
     try:
         unit = int(data.get("unit", 0))
-        score, total = int(data.get("score", 0)), int(data.get("total", 0))
     except (TypeError, ValueError):
-        raise ApiError(400, "A unit and a score are needed") from None
-    kind = str(data.get("kind", ""))
-    if kind not in ("gap", "clue"):
-        raise ApiError(400, "Unknown drill")
-    if not 0 <= score <= total or total == 0:
-        raise ApiError(400, "That score does not fit the drill")
+        raise ApiError(400, "A unit is needed") from None
+    kind, item = str(data.get("kind", "")), str(data.get("item", ""))
+    state, typed = str(data.get("state", "")), str(data.get("typed", ""))
+    if not item:
+        raise ApiError(400, "Which exercise?")
     try:
-        return {"scores": book.save_score(unit, kind, score, total)}
+        return {"progress": book.save_answer(unit, kind, item, typed, state)}
     except KeyError:
         raise ApiError(404, "No such unit") from None
+    except ValueError as err:
+        raise ApiError(400, f"Unknown drill or verdict: {err}") from None
+
+
+def book_clear(data):
+    """Start one drill of one unit over."""
+    try:
+        unit = int(data.get("unit", 0))
+    except (TypeError, ValueError):
+        raise ApiError(400, "A unit is needed") from None
+    try:
+        return {"progress": book.clear(unit, str(data.get("kind", "")))}
+    except KeyError:
+        raise ApiError(404, "No such unit") from None
+    except ValueError:
+        raise ApiError(400, "Unknown drill") from None
 
 
 def warmup_answer(data):
@@ -781,7 +795,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/complete": complete_run,
             "/api/warmup": warmup_new,
             "/api/warmup/answer": warmup_answer,
-            "/api/book/score": book_score,
+            "/api/book/answer": book_answer,
+            "/api/book/clear": book_clear,
             "/api/import": import_file,
             "/api/undo": undo,
             "/api/assistant": assistant_send,
@@ -891,6 +906,9 @@ def keep_backing_up():
 
 def main():
     db.init()
+    seeded = book.seed()
+    if seeded:
+        print(f"Loaded {seeded} exercises from the book.")
     swept = db.sweep_orphans()
     if swept:
         print(f"Tidied up {swept} collection entries that pointed at nothing.")

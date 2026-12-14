@@ -207,6 +207,21 @@
   .bk-answer .wu-eye { margin-left: auto; }
   .bk-answer input:disabled { opacity: 1; background: transparent; border-style: dashed; }
   .bk-verdict { font-weight: 700; font-size: 13px; }
+  .bk-hint { margin: -4px 0 10px; }
+  /* A choice between whole sentences: they are too long for a row of chips,
+     so each option is a line of its own that can be tapped. */
+  .bk-options { display: flex; flex-direction: column; gap: 6px; margin: 2px 0 7px; }
+  .bk-option { text-align: left; font: inherit; color: inherit; cursor: pointer;
+               padding: 8px 12px; min-height: 40px; border: 1px solid var(--line);
+               border-radius: 10px; background: var(--panel); }
+  .bk-option:hover:not(:disabled) { border-color: var(--accent, #7c5cff); }
+  .bk-option.on { border-color: var(--accent, #7c5cff); }
+  .bk-option:disabled { cursor: default; opacity: 1; }
+  .bk-correct { border-color: #1f9d5b; box-shadow: inset 2px 0 0 #1f9d5b; }
+  .bk-chosen { border-color: var(--danger, #e5484d); box-shadow: inset 2px 0 0 var(--danger, #e5484d); }
+  /* Four single words fit side by side; whole sentences do not. */
+  .bk-two { flex-direction: row; flex-wrap: wrap; }
+  .bk-two .bk-option { flex: 0 1 auto; }
   .bk-uk { color: var(--muted); font-size: 13.5px; }
   /* Empty until the answer is in: left in the flow it would reserve a line */
   .bk-uk:empty { display: none; }

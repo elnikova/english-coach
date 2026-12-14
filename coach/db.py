@@ -76,13 +76,23 @@ CREATE TABLE IF NOT EXISTS activity (
     word_id INTEGER,
     at TEXT DEFAULT (datetime('now', 'localtime'))
 );
-CREATE TABLE IF NOT EXISTS book_scores (
+CREATE TABLE IF NOT EXISTS book_exercises (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     unit INTEGER NOT NULL,              -- unit of 4000 Essential English Words, Book 1
-    kind TEXT NOT NULL,                 -- gap | clue
-    score INTEGER NOT NULL,             -- the best run so far
-    total INTEGER NOT NULL,
-    at TEXT DEFAULT (datetime('now', 'localtime')),
-    PRIMARY KEY (unit, kind)
+    kind TEXT NOT NULL,                 -- choose | pick2 | puzzle
+    position INTEGER NOT NULL,          -- the order the book prints them in
+    prompt TEXT NOT NULL DEFAULT '',    -- the question, or empty when the options are whole sentences
+    options TEXT NOT NULL DEFAULT '[]', -- JSON list; empty for an exercise that is typed
+    answer TEXT NOT NULL,               -- the right option, or the word, or two words as JSON
+    UNIQUE (unit, kind, position)
+);
+CREATE TABLE IF NOT EXISTS book_answers (
+    item TEXT PRIMARY KEY,              -- g<word id> | c<word id> | x<exercise id>
+    unit INTEGER NOT NULL,
+    kind TEXT NOT NULL,                 -- gap | clue | choose | pick2 | puzzle
+    typed TEXT NOT NULL DEFAULT '',     -- what she answered, kept so the sheet reads the same tomorrow
+    state TEXT NOT NULL,                -- right | wrong | shown
+    at TEXT DEFAULT (datetime('now', 'localtime'))
 );
 CREATE TABLE IF NOT EXISTS words (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -157,6 +167,9 @@ def init() -> None:
             conn.execute("ALTER TABLE words ADD COLUMN favorite INTEGER DEFAULT 0")
         if "term_key" not in columns:
             conn.execute("ALTER TABLE words ADD COLUMN term_key TEXT DEFAULT ''")
+        # The book drills kept one best score a unit before every answer was
+        # stored; the per-item answers say the same and more.
+        conn.execute("DROP TABLE IF EXISTS book_scores")
         material_columns = {row["name"] for row in conn.execute("PRAGMA table_info(materials)")}
         if "notes" not in material_columns:
             conn.execute("ALTER TABLE materials ADD COLUMN notes TEXT DEFAULT ''")

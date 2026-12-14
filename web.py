@@ -28,6 +28,7 @@ from coach.assistant import Assistant  # noqa: E402
 from coach.filler import filler  # noqa: E402
 from coach import deck  # noqa: E402
 from coach import drills  # noqa: E402
+from coach import book  # noqa: E402
 from coach import irregular  # noqa: E402
 from coach.quiz import build_quiz  # noqa: E402
 from coach.tutor import LEVELS, build_card, build_lesson, categories, detect_kind  # noqa: E402
@@ -466,6 +467,25 @@ def warmup_new(_=None):
     return _warmup_today(fresh=True)
 
 
+def book_score(data):
+    """Store the result of one drill. The app has already checked each answer
+    against the card; this only keeps the tally."""
+    try:
+        unit = int(data.get("unit", 0))
+        score, total = int(data.get("score", 0)), int(data.get("total", 0))
+    except (TypeError, ValueError):
+        raise ApiError(400, "A unit and a score are needed") from None
+    kind = str(data.get("kind", ""))
+    if kind not in ("gap", "clue"):
+        raise ApiError(400, "Unknown drill")
+    if not 0 <= score <= total or total == 0:
+        raise ApiError(400, "That score does not fit the drill")
+    try:
+        return {"scores": book.save_score(unit, kind, score, total)}
+    except KeyError:
+        raise ApiError(404, "No such unit") from None
+
+
 def warmup_answer(data):
     """Record one answer. The app checks as you type; this is the honest copy,
     checked again here against the sheet the server holds."""
@@ -738,6 +758,12 @@ class Handler(BaseHTTPRequestHandler):
             return warmup()
         if path == "/api/irregulars":
             return irregular.listing()
+        if path == "/api/book":
+            if unit := params.get("unit", [""])[0]:
+                if not unit.isdigit() or int(unit) not in book.BY_UNIT:
+                    raise ApiError(400, "No such unit")
+                return book.unit(int(unit))
+            return book.listing()
         if path == "/api/progress":
             return progress()
         raise ApiError(404, "Not found")
@@ -755,6 +781,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/complete": complete_run,
             "/api/warmup": warmup_new,
             "/api/warmup/answer": warmup_answer,
+            "/api/book/score": book_score,
             "/api/import": import_file,
             "/api/undo": undo,
             "/api/assistant": assistant_send,

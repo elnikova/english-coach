@@ -76,6 +76,14 @@ CREATE TABLE IF NOT EXISTS activity (
     word_id INTEGER,
     at TEXT DEFAULT (datetime('now', 'localtime'))
 );
+CREATE TABLE IF NOT EXISTS book_scores (
+    unit INTEGER NOT NULL,              -- unit of 4000 Essential English Words, Book 1
+    kind TEXT NOT NULL,                 -- gap | clue
+    score INTEGER NOT NULL,             -- the best run so far
+    total INTEGER NOT NULL,
+    at TEXT DEFAULT (datetime('now', 'localtime')),
+    PRIMARY KEY (unit, kind)
+);
 CREATE TABLE IF NOT EXISTS words (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     term TEXT NOT NULL UNIQUE COLLATE NOCASE,

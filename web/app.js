@@ -347,6 +347,9 @@ const TITLES = {
   stats: ['Stats', 'What you did, what the vocabulary is made of, and how this device is holding it.'],
   verbs: ['Irregular verbs', 'Grouped by what the forms do, not by the alphabet — '
                              + 'put, cut and shut behave the same, so they sit together.'],
+  book: ['Exercises', '4000 Essential English Words, Book 1 — thirty units of twenty words. '
+                      + 'Both exercises are built from your own cards, so an edited card '
+                      + 'changes the exercise with it.'],
   chat: ['Coach', 'Write or speak in English — the coach replies and corrects your mistakes.'],
   assistant: ['Assistant', 'Describe a task in your own words. It checks the vocabulary first '
                            + 'and writes only after you confirm.'],
@@ -2053,6 +2056,210 @@ $('iv-practise').addEventListener('click', (e) => {
   e.target.textContent = ivPractise ? 'Show the forms' : 'Hide the forms';
   if (!ivPractise) ivAnswers.clear();
   if (ivData) ivDraw();
+});
+
+// ---------- Book exercises ----------
+/* 4000 Essential English Words, Book 1: thirty units of twenty words. The
+   server builds both drills out of her own cards, so the sentence and the clue
+   are the ones she sees on the card. Everything is typed; the book's crossword
+   grid is gone, the clues stay. */
+let bkUnits = null, bkUnit = null, bkDrill = 'gap', bkSaved = false;
+const bkAnswers = new Map();        // item id -> 'right' | 'wrong' | 'shown'
+
+/** Accept the word however she capitalises it, and accept a form of it. */
+const bkSame = (given, wanted) => {
+  const tidy = (s) => String(s).toLowerCase().replace(/[’']/g, "'").replace(/\s+/g, ' ').trim();
+  return tidy(given) === tidy(wanted);
+};
+
+const bkItems = () => (bkUnit ? bkUnit[bkDrill] || [] : []);
+
+function bkTally() {
+  let answered = 0, right = 0, looked = 0;
+  for (const [id, state] of bkAnswers) {
+    if (!bkItems().some((i) => i.id === id)) continue;
+    answered++;
+    if (state === 'right') right++;
+    if (state === 'shown') looked++;
+  }
+  return {answered, right, looked};
+}
+
+function bkDrawProgress() {
+  if (!bkUnit) {
+    const done = bkUnits ? bkUnits.units.filter((u) => u.gap && u.clue).length : 0;
+    $('bk-progress').textContent = bkUnits
+      ? `${bkUnits.have} of ${bkUnits.words} words are in your vocabulary`
+        + (done ? ` · ${done} of 30 units finished` : '') : '';
+    return;
+  }
+  const {answered, right, looked} = bkTally();
+  const total = bkItems().length;
+  $('bk-progress').textContent = answered
+    ? `${answered} of ${total} · ${right} right` + (looked ? ` · ${looked} looked up` : '')
+    : `${total} to go`;
+}
+
+/** Saved once the whole drill is answered, so the unit list shows the best run. */
+async function bkMaybeSave() {
+  const {answered, right} = bkTally();
+  const total = bkItems().length;
+  if (bkSaved || !total || answered < total) return;
+  bkSaved = true;
+  try {
+    const res = await api('/api/book/score', 'POST',
+      {unit: bkUnit.unit, kind: bkDrill, score: right, total});
+    bkUnit.scores = res.scores;
+    const row = bkUnits && bkUnits.units.find((u) => u.unit === bkUnit.unit);
+    if (row) row[bkDrill] = [Math.max(right, (row[bkDrill] || [0])[0]), total];
+    bkDrawDrills();
+  } catch (err) { showError($('bk-error'), err); }
+}
+
+/** One exercise: the sentence or the clue, a box to type in, and a verdict. */
+function bkRow(item) {
+  const row = h('div', {class: 'bk-row'});
+  const prompt = h('p', {class: 'bk-prompt'}, item.prompt);
+  const box = h('input', {type: 'text', class: 'bk-input', autocomplete: 'off',
+                          autocapitalize: 'none', spellcheck: 'false',
+                          'aria-label': 'The word that fits'});
+  const verdict = h('span', {class: 'bk-verdict'});
+  const uk = h('span', {class: 'bk-uk'});
+
+  const settle = (state) => {
+    bkAnswers.set(item.id, state);
+    row.classList.remove('bk-right', 'bk-wrong', 'bk-looked');
+    row.classList.add(state === 'right' ? 'bk-right' : state === 'shown' ? 'bk-looked' : 'bk-wrong');
+    box.disabled = true;
+    verdict.replaceChildren(state === 'right' ? '✓'
+      : h('span', {}, state === 'shown' ? '👁 ' : '✗ ',
+          h('b', {}, item.answer), ' ', speakButton(item.answer)));
+    uk.textContent = item.uk || '';
+    give.hidden = true;                       // nothing left to show
+    bkMarkBank(item.answer, state === 'right');
+    bkDrawProgress();
+    bkMaybeSave();
+  };
+  const check = () => {
+    if (bkAnswers.has(item.id) || !box.value.trim()) return;
+    settle(bkSame(box.value, item.answer) ? 'right' : 'wrong');
+  };
+  box.addEventListener('blur', check);
+  box.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    check();
+    const boxes = [...$('bk-list').querySelectorAll('.bk-input:not([disabled])')];
+    if (boxes.length) boxes[0].focus();
+  });
+  const give = h('button', {class: 'wu-eye', type: 'button', onclick: () => {
+    box.value = item.answer; settle('shown');
+  }}, 'Show');
+
+  row.append(prompt, h('div', {class: 'bk-answer'}, box, verdict, uk, give));
+  const already = bkAnswers.get(item.id);
+  if (already) {
+    if (already !== 'wrong') box.value = item.answer;
+    settle(already);
+  }
+  return row;
+}
+
+/** Cross a word off the bank the moment it is placed, so the choice narrows. */
+function bkMarkBank(word, placed) {
+  if (!placed) return;
+  for (const chip of $('bk-list').querySelectorAll('.bk-word')) {
+    if (chip.textContent === word) chip.classList.add('bk-used');
+  }
+}
+
+const bkLabel = (score) => (score ? ` ${score[0]}/${score[1]}` : '');
+
+function bkDrawDrills() {
+  const scores = (bkUnit && bkUnit.scores) || {};
+  segment($('bk-drills'), [
+    ['gap', 'Fill the gap' + bkLabel(scores.gap && [scores.gap.score, scores.gap.total]),
+     bkUnit ? bkUnit.gap.length : 0],
+    ['clue', 'Name the word' + bkLabel(scores.clue && [scores.clue.score, scores.clue.total]),
+     bkUnit ? bkUnit.clue.length : 0]],
+  bkDrill, (value) => { bkDrill = value; bkSaved = false; bkDrawUnit(); });
+}
+
+/** The thirty units, with how much of each is in her vocabulary and learned. */
+function bkDrawUnits() {
+  $('bk-back').hidden = true;
+  $('bk-drills').hidden = true;
+  $('bk-where').textContent = '';
+  const cards = bkUnits.units.map((u) => {
+    const bars = h('div', {class: 'bk-bar'},
+      h('i', {style: `width:${Math.round(100 * u.learned / Math.max(u.words, 1))}%`}));
+    const marks = [];
+    if (u.gap) marks.push(h('span', {class: 'bk-mark'}, 'Gaps ' + u.gap[0] + '/' + u.gap[1]));
+    if (u.clue) marks.push(h('span', {class: 'bk-mark'}, 'Words ' + u.clue[0] + '/' + u.clue[1]));
+    return h('button', {class: 'bk-unit' + (u.gap && u.clue ? ' bk-done' : ''), type: 'button',
+                        onclick: () => bkOpen(u.unit)},
+      h('b', {}, 'Unit ' + u.unit),
+      h('span', {class: 'muted small'}, `${u.learned} of ${u.words} learned`),
+      bars,
+      marks.length ? h('div', {class: 'bk-marks'}, ...marks) : null);
+  });
+  $('bk-list').replaceChildren(h('div', {class: 'bk-units'}, ...cards));
+  bkDrawProgress();
+}
+
+/** One unit: the word bank, then the exercises. */
+function bkDrawUnit() {
+  $('bk-back').hidden = false;
+  $('bk-drills').hidden = false;
+  $('bk-where').textContent = `Unit ${bkUnit.unit}`;
+  bkDrawDrills();
+  const blocks = [];
+  if (bkDrill === 'gap' && bkUnit.bank.length) {
+    blocks.push(h('div', {class: 'card bk-bank'},
+      h('h3', {class: 'sec'}, 'Word bank'),
+      h('div', {class: 'bk-words'},
+        ...bkUnit.bank.map((w) => h('span', {class: 'bk-word'
+          + (bkItems().some((i) => i.answer === w && bkAnswers.get(i.id) === 'right')
+             ? ' bk-used' : '')}, w)))));
+  }
+  const items = bkItems();
+  blocks.push(items.length
+    ? h('div', {class: 'card'}, h('div', {class: 'bk-rows'}, ...items.map(bkRow)))
+    : h('div', {class: 'empty'}, 'Nothing to practise in this unit yet.'));
+  if (bkUnit.missing.length) {
+    blocks.push(h('p', {class: 'muted small'},
+      'Not in your vocabulary: ' + bkUnit.missing.join(', ')));
+  }
+  $('bk-list').replaceChildren(...blocks);
+  bkDrawProgress();
+}
+
+async function bkOpen(number) {
+  showSkeleton($('bk-list'), 6);
+  try {
+    bkUnit = await api('/api/book?unit=' + number);
+    bkAnswers.clear();
+    bkSaved = false;
+    $('bk-error').hidden = true;
+    bkDrawUnit();
+  } catch (err) { showError($('bk-error'), err); $('bk-list').replaceChildren(); }
+}
+
+loaders.book = async () => {
+  if (bkUnit) return bkDrawUnit();
+  if (bkUnits) return bkDrawUnits();
+  showSkeleton($('bk-list'), 6);
+  try {
+    bkUnits = await api('/api/book');
+    $('bk-error').hidden = true;
+    bkDrawUnits();
+  } catch (err) { showError($('bk-error'), err); $('bk-list').replaceChildren(); }
+};
+
+$('bk-back').addEventListener('click', () => {
+  bkUnit = null;
+  bkAnswers.clear();
+  loaders.book();
 });
 
 // ---------- Quiz ----------

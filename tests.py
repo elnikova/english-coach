@@ -662,6 +662,110 @@ def test_irregular_verbs():
         db.delete_word(row["id"])
 
 
+def test_book_exercises():
+    print("\nBook exercises")
+    from coach import book
+    check("thirty units", len(book.UNITS) == 30, str(len(book.UNITS)))
+    check("six hundred words, less the ones the scan lost",
+          560 < len(book.TERMS) < 600, str(len(book.TERMS)))
+    numbers = [unit for unit, _ in book.UNITS]
+    check("the units are numbered 1 to 30", numbers == list(range(1, 31)))
+    every = [term for _, terms in book.UNITS for term in terms]
+    check("no word is in two units", len(every) == len(set(every)),
+          str([t for t in every if every.count(t) > 1]))
+
+    # the gap: the word is cut out of its own sentence
+    check("a plain word is cut out",
+          book._blank("They arrived by the early train.", "arrive")
+          == "They ____ by the early train.")
+    check("an irregular past is recognised too",
+          book._blank("My mother hung it on the wall.", "hang")
+          == "My mother ____ it on the wall.")
+    check("a doubled consonant is recognised",
+          book._blank("He dropped the glass.", "drop") == "He ____ the glass.")
+    check("a sentence without the word yields no exercise",
+          book._blank("The weather is fine.", "arrive") is None)
+    check("only the first mention goes, so the sentence stays readable",
+          book._blank("A duck is a duck.", "duck") == "A ____ is a duck.")
+
+    # the clue: the definition must not contain the answer
+    check("the word is hidden in its own definition",
+          book._mask("August comes right after July.", "August")
+          == "____ comes right after July.")
+    check("every mention is hidden",
+          book._mask("To arrive is to arrive somewhere.", "arrive")
+          == "To ____ is to ____ somewhere.")
+    check("a word that merely starts the same is left alone",
+          book._mask("A lover of art.", "love") == "A lover of art.",
+          book._mask("A lover of art.", "love"))
+
+    first = card("appletree", translation_uk="яблуня", definition_en="An appletree grows apples.",
+                 examples=[{"en": "The appletree is tall.", "uk": ""}])
+    db.add_word(first)
+    saved = book.UNITS[0]
+    try:
+        book.UNITS[0] = (1, ["appletree"])
+        book.BY_UNIT[1] = ["appletree"]
+        book.TERMS["appletree"] = 1
+        unit = book.unit(1)
+        check("the unit offers its words as a bank", unit["bank"] == ["appletree"])
+        check("the gap comes from the card's own sentence",
+              unit["gap"][0]["prompt"] == "The ____ is tall.", str(unit["gap"]))
+        check("the clue comes from the card's own definition",
+              unit["clue"][0]["prompt"] == "An ____ grows apples.", str(unit["clue"]))
+        check("the answer travels with the exercise", unit["gap"][0]["answer"] == "appletree")
+        check("the translation is there to show afterwards",
+              unit["clue"][0]["uk"] == "яблуня")
+
+        # scores
+        book.save_score(1, "gap", 7, 10)
+        check("a score is kept", book.scores(1)["gap"]["score"] == 7)
+        book.save_score(1, "gap", 4, 10)
+        check("a worse run does not replace the best",
+              book.scores(1)["gap"]["score"] == 7, str(book.scores(1)))
+        book.save_score(1, "gap", 9, 10)
+        check("a better run does", book.scores(1)["gap"]["score"] == 9)
+        listing = book.listing()
+        check("the listing carries the best score",
+              listing["units"][0]["gap"] == (9, 10), str(listing["units"][0]))
+        failed = False
+        try:
+            book.save_score(1, "crossword", 1, 1)
+        except ValueError:
+            failed = True
+        check("an unknown drill is refused", failed)
+        failed = False
+        try:
+            book.unit(99)
+        except KeyError:
+            failed = True
+        check("an unknown unit is refused", failed)
+    finally:
+        book.UNITS[0] = saved
+        book.BY_UNIT[1] = saved[1]
+        book.TERMS.pop("appletree", None)
+        db.execute("DELETE FROM book_scores WHERE unit = 1")
+        row = db.find_word("appletree")
+        if row:
+            db.delete_word(row["id"])
+
+    # the words she keeps under a longer name are still found
+    db.add_word(card("the appleseed", translation_uk="яблучне зерня"))
+    saved = book.UNITS[0]
+    try:
+        book.UNITS[0] = (1, ["appleseed"])
+        book.BY_UNIT[1] = ["appleseed"]
+        book.TERMS["appleseed"] = 1
+        check("a card kept under an article is found by its key",
+              "appleseed" in book._cards())
+    finally:
+        book.UNITS[0] = saved
+        book.BY_UNIT[1] = saved[1]
+        book.TERMS.pop("appleseed", None)
+        row = db.find_word("the appleseed")
+        if row:
+            db.delete_word(row["id"])
+
 def test_statistics_page():
     print("\nStatistics")
     import web
@@ -1209,6 +1313,7 @@ def main():
         test_one_list_of_levels()
         test_alphabet_ignores_articles()
         test_irregular_verbs()
+        test_book_exercises()
         test_statistics_page()
         test_auth()
         test_other_sites()

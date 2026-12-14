@@ -172,6 +172,63 @@
   }
 
 
+/* Book exercises. The unit grid is the table of contents; inside a unit every
+   answer is typed, so the row is a sentence with a box under it rather than a
+   table — a gap-fill sentence is too long to share a line on a phone. */
+.bk-units { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); }
+  .bk-unit { display: flex; flex-direction: column; gap: 5px; text-align: left;
+             padding: 12px 14px; border: 1px solid var(--line); border-radius: 14px;
+             background: var(--card); color: inherit; font: inherit; cursor: pointer; }
+  .bk-unit:hover { border-color: var(--accent, #7c5cff); }
+  .bk-unit b { font-size: 15px; }
+  .bk-done { border-color: #1f9d5b55; }
+  .bk-bar { height: 5px; border-radius: 3px; background: var(--line); overflow: hidden;
+            margin-top: 3px; }
+  .bk-bar i { display: block; height: 100%; background: var(--accent, #7c5cff); }
+  .bk-marks { display: flex; flex-wrap: wrap; gap: 4px 8px; margin-top: 3px; }
+  .bk-mark { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+
+/* The word bank is the book's own crutch: the twenty words of the unit, with
+   the ones already placed struck through so the choice narrows as she goes. */
+.bk-words { display: flex; flex-wrap: wrap; gap: 6px 10px; }
+  .bk-word { padding: 3px 9px; border: 1px solid var(--line); border-radius: 999px;
+             font-size: 13.5px; }
+  .bk-used { color: var(--muted); text-decoration: line-through; border-style: dashed; }
+
+.bk-rows { display: flex; flex-direction: column; }
+  .bk-row { padding: 11px 2px; border-top: 1px solid var(--line); }
+  .bk-row:first-child { border-top: 0; }
+  .bk-prompt { margin: 0 0 7px; line-height: 1.45; }
+  .bk-answer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  /* The box is as wide as a long word, not as wide as the card: a field the
+     width of the page invites a sentence, and one word is wanted. */
+  .bk-answer input[type=text] { flex: 0 1 13em; width: 13em; min-width: 120px;
+              padding: 6px 10px; min-height: 40px; border-radius: 9px; }
+  .bk-answer .wu-eye { margin-left: auto; }
+  .bk-answer input:disabled { opacity: 1; background: transparent; border-style: dashed; }
+  .bk-verdict { font-weight: 700; font-size: 13px; }
+  .bk-uk { color: var(--muted); font-size: 13.5px; }
+  /* Empty until the answer is in: left in the flow it would reserve a line */
+  .bk-uk:empty { display: none; }
+  .bk-right .bk-verdict { color: #1f9d5b; }
+  .bk-wrong .bk-verdict { color: var(--danger, #e5484d); }
+  .bk-looked .bk-verdict { color: var(--muted); font-weight: 600; }
+  .bk-wrong input[type=text] { border-color: var(--danger, #e5484d); }
+  /* The gap itself: wide enough to read as a gap at any font size */
+  .bk-prompt { word-break: break-word; }
+  /* On a phone the box takes the rest of the line beside Show rather than a
+     line of its own: twenty exercises, and a spare row each is a long scroll. */
+  @media (max-width: 560px) {
+    .bk-units { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+    .bk-answer input[type=text] { flex: 1 1 8em; width: auto; min-width: 0; }
+    /* The box already takes the free space here, so Show must not also claim
+       it: an auto margin would push the button onto a line of its own. */
+    .bk-answer .wu-eye { margin-left: 0; }
+    /* The translation goes under the row, after Show, not between them */
+    .bk-uk { order: 10; flex: 1 1 100%; }
+  }
+
+
 /* Statistics. The chart is forty-odd rectangles rather than a charting
    library: the page has to open with the laptop off, like the rest. */
 .st-nums { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }

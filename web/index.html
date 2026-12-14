@@ -25,6 +25,7 @@
   <button data-view="warmup">Warm-up <span class="badge" id="n-warmup" hidden></span></button>
   <button data-view="quiz">Quiz</button>
   <button data-view="verbs">Irregulars</button>
+  <button data-view="book">Exercises</button>
   <button data-view="stats">Stats</button>
   <button data-view="chat">Coach</button>
   <button data-view="assistant">Assistant</button>
@@ -228,6 +229,19 @@
   </section>
 
   <!-- Irregular verbs -->
+  <section class="view" id="book">
+    <div class="row no-print" style="justify-content:space-between;margin-bottom:14px;gap:10px">
+      <div class="row" style="gap:8px">
+        <button class="btn sm" id="bk-back" type="button" hidden>&larr; All units</button>
+        <span class="muted small" id="bk-where" role="status" aria-live="polite"></span>
+      </div>
+      <span class="muted small" id="bk-progress" role="status" aria-live="polite"></span>
+    </div>
+    <div class="seg" id="bk-drills" role="group" aria-label="Exercise" hidden></div>
+    <div id="bk-list"></div>
+    <div class="error" id="bk-error" hidden></div>
+  </section>
+
   <section class="view" id="verbs">
     <div class="row no-print" style="justify-content:space-between;margin-bottom:14px;gap:10px">
       <div class="row" style="gap:8px">

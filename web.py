@@ -97,6 +97,15 @@ class ApiError(Exception):
         self.status = status
 
 
+def _body(raw: bytes) -> dict:
+    """The request body as an object. Every handler reads it with .get, so a
+    list or a bare string is refused here instead of ending in a 500."""
+    data = json.loads(raw or b"{}")
+    if not isinstance(data, dict):
+        raise ApiError(400, "The request body must be a JSON object")
+    return data
+
+
 # ---------- API handlers ----------
 
 def chat_start(_):
@@ -277,7 +286,8 @@ def material_update(material_id, data):
     if "level" in data:
         if data["level"] not in LEVELS:
             raise ApiError(400, "Unknown level")
-        db.set_material_level(material_id, data["level"])
+        if not db.set_material_level(material_id, data["level"]):
+            raise ApiError(404, "Material not found")
         changed = True
     if "notes" in data:
         if not db.set_material_notes(material_id, str(data["notes"])[:5000]):
@@ -369,6 +379,8 @@ def word_create(data):
 
 
 def word_update(word_id, data):
+    if not db.query("SELECT 1 FROM words WHERE id = ?", (word_id,)):
+        raise ApiError(404, "Word not found")
     # The term itself can be renamed: it decides both the lookup and the letter
     # the card sits under in the vocabulary. The other fields are left alone.
     if "term" in data:
@@ -716,7 +728,7 @@ class Handler(BaseHTTPRequestHandler):
         if length > MAX_BODY:
             return self._json(413, {"error": f"Files are too large ({MAX_UPLOAD_MB} MB in total)"})
         raw = self.rfile.read(length)
-        self._api(lambda: self._post(self.path, json.loads(raw or b"{}")))
+        self._api(lambda: self._post(self.path, _body(raw)))
 
     def do_DELETE(self):
         if not self._allowed():
@@ -773,7 +785,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/irregulars":
             return irregular.listing()
         if path == "/api/book":
-            if unit := params.get("unit", [""])[0]:
+            # params already holds plain strings: indexing one would keep
+            # only its first digit and turn unit 12 into unit 1
+            if unit := params.get("unit", ""):
                 if not unit.isdigit() or int(unit) not in book.BY_UNIT:
                     raise ApiError(400, "No such unit")
                 return book.unit(int(unit))

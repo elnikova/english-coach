@@ -596,6 +596,22 @@ def test_api():
     _, status = post("/api/nonexistent", {})
     check("an unknown path gives 404", status == 404, str(status))
 
+    # A two-digit unit used to open the unit of its first digit: 12 -> 1
+    for number in (1, 12, 30):
+        body, _ = get(f"/api/book?unit={number}")
+        check(f"unit {number} opens unit {number}", body.get("unit") == number, str(body.get("unit")))
+
+    # A body that is valid JSON but not an object is refused, not a 500
+    for payload in ([], "text", 5):
+        body, status = post("/api/words", payload)
+        check(f"a {type(payload).__name__} body gives 400", status == 400, f"{status} {body}")
+
+    # Editing something that is not there says so instead of answering ok
+    body, status = post("/api/words/999999", {"note": "x"})
+    check("editing a missing word gives 404", status == 404, f"{status} {body}")
+    body, status = post("/api/materials/999999", {"level": "B1"})
+    check("a level for a missing lesson gives 404", status == 404, f"{status} {body}")
+
     server.shutdown()
 
 
@@ -987,6 +1003,33 @@ def test_import():
     except ValueError as error:
         check("a file that is not an export is refused", "export" in str(error).lower())
 
+    # A hand-edited file with odd shapes: the odd parts are passed over
+    try:
+        odd = db.import_all({"words": [{"term": "odd shapes", "collections": [[1], "x", None]}],
+                             "collections": ["just a name", {"id": [1], "name": "Odd one"}],
+                             "categories": "not a list", "materials": ["a string", None]})
+        check("odd shapes in a file do not stop the import", odd["words"] == 1, str(odd))
+    except Exception as error:
+        check("odd shapes in a file do not stop the import", False, repr(error))
+    if found := db.find_word("odd shapes"):
+        db.delete_word(found["id"])
+    for entry in db.list_collections():
+        if entry["name"] == "Odd one":
+            db.delete_collection(entry["id"])
+
+    # Two devices adding the same word at once: the second is "already there"
+    real_find = db.find_word
+    db.add_word(card("race word"))
+    db.find_word = lambda term: None          # as if the lookup ran before the first insert
+    try:
+        check("a duplicate that slips past the lookup is refused quietly",
+              db.add_word(card("race word")) is None)
+    except Exception as error:
+        check("a duplicate that slips past the lookup is refused quietly", False, repr(error))
+    finally:
+        db.find_word = real_find
+    db.delete_word(db.find_word("race word")["id"])
+
     db.delete_word(added["id"])
     db.delete_word(db.find_word("already here")["id"])
 
@@ -1249,9 +1292,36 @@ def test_filler():
             time.sleep(0.1)
         check("Stop is obeyed without waiting out the pause", job2.running is False)
         check("and says so", "Stopped" in job2.state()["message"], job2.state()["message"])
+
+        # Stop then Start while a request is still out: the old run must not
+        # wake up and go on beside the new one
+        callers, release, entered = [], threading.Event(), threading.Event()
+
+        def slow_card(term, hint=""):
+            callers.append(threading.get_ident())
+            entered.set()
+            release.wait(5)
+            return fake_card(term, hint)
+
+        db.add_word(card("stub four", translation_uk="x", examples=[]))
+        db.add_word(card("stub five", translation_uk="x", examples=[]))
+        module.build_card, module.PAUSE = slow_card, 0.01
+        job3 = module.Filler()
+        job3.start()
+        entered.wait(5)
+        job3.stop()
+        check("Start right after Stop is accepted", job3.start() is True)
+        release.set()
+        for _ in range(100):
+            if not job3.running:
+                break
+            time.sleep(0.1)
+        check("the stopped run does not carry on beside the new one",
+              len(callers) >= 2 and callers.count(callers[0]) == 1, str(callers))
+        check("and the new run finishes", job3.running is False, str(job3.state()))
     finally:
         module.build_card, module.PAUSE = real_card, real_pause
-        for term in ("stub one", "stub two", "impossible", "stub three"):
+        for term in ("stub one", "stub two", "impossible", "stub three", "stub four", "stub five"):
             if found := db.find_word(term):
                 db.delete_word(found["id"])
 

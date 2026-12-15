@@ -28,6 +28,10 @@ class Filler:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        # Each run gets its own stop signal. With one shared flag, Stop then
+        # Start would wake the old thread too, mid-request, and two of them
+        # would go through the cards side by side, spending the quota twice.
+        self._halt = threading.Event()
         self.running = False
         self.done = 0
         self.failed = 0
@@ -52,29 +56,26 @@ class Filler:
             self.current = ""
             self.message = ""
             self._skip = set()
-            self._thread = threading.Thread(target=self._work, daemon=True)
+            self._halt = threading.Event()
+            self._thread = threading.Thread(target=self._work, args=(self._halt,), daemon=True)
             self._thread.start()
             return True
 
     def stop(self) -> None:
-        self.running = False
-        self.message = "Stopped."
+        with self._lock:
+            self._halt.set()
+            self.running = False
+            self.message = "Stopped."
 
-    def _wait(self, seconds: float) -> bool:
-        """Sleep in short steps so Stop is felt at once. False means: stop now."""
-        until = time.monotonic() + seconds
-        while True:
-            left = until - time.monotonic()
-            if left <= 0:
-                return self.running
-            if not self.running:
-                return False
-            time.sleep(min(0.5, left))   # never longer than what is left to wait
+    @staticmethod
+    def _wait(halt: threading.Event, seconds: float) -> bool:
+        """Sleep, but wake at once on Stop. False means: stop now."""
+        return not halt.wait(seconds)
 
-    def _work(self) -> None:
+    def _work(self, halt: threading.Event) -> None:
         quota_hits = 0
         try:
-            while self.running:
+            while not halt.is_set():
                 row = db.next_incomplete(self._skip)
                 if not row:
                     self.message = ("Every card has examples now." if not self._skip
@@ -84,6 +85,8 @@ class Filler:
                 try:
                     item = build_card(row["term"])
                 except LlmError as error:
+                    if halt.is_set():
+                        break
                     text = str(error).lower()
                     if "limit" in text or "quota" in text:
                         quota_hits += 1
@@ -93,16 +96,22 @@ class Filler:
                                             " from where it stopped.")
                             break
                         self.message = f"Waiting out the free limit ({quota_hits})…"
-                        if not self._wait(QUOTA_WAIT):
+                        if not self._wait(halt, QUOTA_WAIT):
                             break
                         continue
                     # Something about this one card: leave it and move on
                     self._skip.add(row["id"])
                     self.failed += 1
                     self.message = f"{row['term']}: {error}"
-                    if not self._wait(PAUSE):
+                    if not self._wait(halt, PAUSE):
                         break
                     continue
+                if halt.is_set():
+                    # Stopped while the request was out: keep the card it paid
+                    # for, but leave the counters to whatever run comes next.
+                    if item:
+                        db.complete_word(row["id"], item)
+                    break
                 if item:
                     db.complete_word(row["id"], item)
                     after = db.get_word(row["id"]) or {}
@@ -119,13 +128,17 @@ class Filler:
                 else:
                     self._skip.add(row["id"])
                     self.failed += 1
-                if not self._wait(PAUSE):
+                if not self._wait(halt, PAUSE):
                     break
         except Exception as error:                      # never take the server down
-            self.message = f"Stopped after an unexpected error: {error}"
+            if not halt.is_set():
+                self.message = f"Stopped after an unexpected error: {error}"
         finally:
-            self.running = False
-            self.current = ""
+            with self._lock:
+                # A run that was stopped and replaced must not switch off the new one
+                if self._halt is halt:
+                    self.running = False
+                    self.current = ""
 
 
 filler = Filler()

@@ -544,7 +544,7 @@ def import_all(data: dict) -> dict:
     counts = {"words": 0, "skipped": 0, "collections": 0, "categories": 0, "lessons": 0}
 
     known = {name.lower() for name in category_names()}
-    for name in data.get("categories") or []:
+    for name in _list(data.get("categories")):
         if isinstance(name, str) and name.strip() and name.strip().lower() not in known:
             add_category(name.strip()[:40])
             known.add(name.strip().lower())
@@ -553,14 +553,18 @@ def import_all(data: dict) -> dict:
     # Collections are matched by name: the ids in the file mean nothing here
     by_name = {c["name"].lower(): c["id"] for c in list_collections()}
     file_ids: dict[int, int] = {}
-    for entry in data.get("collections") or []:
-        name = str((entry or {}).get("name") or "").strip()[:40]
+    # A hand-edited file can hold anything; whatever is not the right shape is
+    # passed over rather than allowed to stop the whole import.
+    for entry in _list(data.get("collections")):
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()[:40]
         if not name:
             continue
         if name.lower() not in by_name:
             by_name[name.lower()] = add_collection(name)
             counts["collections"] += 1
-        if (entry or {}).get("id") is not None:
+        if isinstance(entry.get("id"), int):
             file_ids[entry["id"]] = by_name[name.lower()]
 
     for word in data["words"]:
@@ -590,14 +594,16 @@ def import_all(data: dict) -> dict:
         for key in ("learned", "favorite"):
             if word.get(key):
                 execute(f"UPDATE words SET {key} = 1 WHERE id = ?", (word_id,))
-        for old_id in word.get("collections") or []:
-            if new_id := file_ids.get(old_id):
+        for old_id in _list(word.get("collections")):
+            if isinstance(old_id, int) and (new_id := file_ids.get(old_id)):
                 execute("INSERT OR IGNORE INTO word_collections (word_id, collection_id)"
                         " VALUES (?,?)", (word_id, new_id))
 
     titles = {m["title"].lower() for m in list_materials()}
-    for material in data.get("materials") or []:
-        title = str((material or {}).get("title") or "").strip()
+    for material in _list(data.get("materials")):
+        if not isinstance(material, dict):
+            continue
+        title = str(material.get("title") or "").strip()
         if not title or title.lower() in titles or not isinstance(material.get("lesson"), dict):
             continue
         add_material(title, material.get("source_type", "text"), material.get("source_text", ""),
@@ -605,6 +611,11 @@ def import_all(data: dict) -> dict:
         titles.add(title.lower())
         counts["lessons"] += 1
     return counts
+
+
+def _list(value) -> list:
+    """A list from the import file, or an empty one if it is anything else."""
+    return value if isinstance(value, list) else []
 
 
 def query(sql: str, params: tuple = ()) -> list[dict]:
@@ -702,12 +713,14 @@ def delete_material(material_id: int) -> str | None:
     return token
 
 
-def set_material_level(material_id: int, level: str) -> None:
+def set_material_level(material_id: int, level: str) -> bool:
     material = get_material(material_id)
-    if material:
-        material["lesson"]["level"] = level
-        execute("UPDATE materials SET lesson = ? WHERE id = ?",
-                (json.dumps(material["lesson"], ensure_ascii=False), material_id))
+    if not material:
+        return False
+    material["lesson"]["level"] = level
+    execute("UPDATE materials SET lesson = ? WHERE id = ?",
+            (json.dumps(material["lesson"], ensure_ascii=False), material_id))
+    return True
 
 
 # ---------- Vocabulary ----------
@@ -820,12 +833,25 @@ def set_word_collection(word_id: int, collection_id: int, on: bool) -> bool:
     return True
 
 
+def _insert_word(sql: str, params: tuple) -> int | None:
+    """Insert a card, or None if the same term got in first.
+
+    The lookup before it and the insert are two steps, so phone and laptop
+    adding one word at the same moment can both pass the lookup. The UNIQUE
+    column catches the second; this turns that into "already there".
+    """
+    try:
+        return execute(sql, params)
+    except sqlite3.IntegrityError:
+        return None
+
+
 def add_word(item: dict, material_id: int | None = None) -> int | None:
     """Add a card; returns None if the word is already there."""
     term = (item.get("term") or "").strip()
     if not term or find_word(term):
         return None
-    return execute(
+    return _insert_word(
         "INSERT INTO words (term, term_key, transcription, part_of_speech, forms, translation,"
         " definition, level, category, examples, family, synonyms, material_id)"
         " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -878,7 +904,7 @@ def add_light_word(entry: dict, level: str, category: str) -> int | None:
     term = (entry.get("term") or "").strip()
     if not term or find_word(term):
         return None
-    return execute(
+    return _insert_word(
         "INSERT INTO words (term, term_key, transcription, part_of_speech, forms, translation,"
         " definition, level, category, examples, family, synonyms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         (term, normalize_term(term), "", entry.get("part_of_speech", ""), "",

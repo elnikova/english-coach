@@ -409,7 +409,7 @@ function markTheme() {
     b.setAttribute('aria-pressed', on ? 'true' : 'false');
   });
   const bar = document.querySelector('meta[name="theme-color"]');  // the browser bar colour on a phone
-  if (bar) bar.content = now === 'dark' ? '#131120' : '#faf8ff';
+  if (bar) bar.content = now === 'dark' ? '#141a2b' : '#eef1f3';
 }
 document.querySelectorAll('[data-theme-set]').forEach((b) => b.addEventListener('click', () => {
   const mode = b.dataset.themeSet;
@@ -1465,7 +1465,7 @@ try { reviewSide = localStorage.getItem('reviewSide') || 'en'; } catch (e) {}
 function reviewFront(w, side) {
   if (side === 'uk') return h('div', null, h('div', {class: 'term'}, w.translation));
   return h('div', null,
-    h('div', {class: 'term'}, w.term, ' ', speakButton(w.term)),
+    h('div', {class: 'term'}, h('span', {class: 'hl'}, w.term), ' ', speakButton(w.term)),
     h('div', {class: 'ipa'}, w.transcription));
 }
 /** The back: what the front did not show, plus the details. */
@@ -1490,7 +1490,7 @@ function reviewBack(w, side) {
     relatedList(w, 'synonyms', 'Synonyms'),
     w.note && h('div', {class: 'note small', style: 'margin-top:12px'}, w.note)];
   if (side === 'uk') return h('div', {class: 'flip'},
-    h('div', {class: 'term'}, w.term, ' ', speakButton(w.term)),
+    h('div', {class: 'term'}, h('span', {class: 'hl'}, w.term), ' ', speakButton(w.term)),
     h('div', {class: 'ipa'}, w.transcription, ' ', h('span', {class: 'pos'}, w.part_of_speech)),
     ...detail);
   return h('div', {class: 'flip'},

@@ -596,6 +596,15 @@ def test_api():
     _, status = post("/api/nonexistent", {})
     check("an unknown path gives 404", status == 404, str(status))
 
+    # The typefaces are served from the app itself, so it looks the same offline
+    font, response = get("/fonts/literata-latin-wght-normal.woff2", decode=False)
+    check("a font file is served", font[:4] == b"wOF2" and response.headers["Content-Type"] == "font/woff2")
+    try:
+        get("/fonts/missing.woff2", decode=False)
+        check("a font that is not there gives 404", False, "it was served")
+    except urllib.error.HTTPError as error:
+        check("a font that is not there gives 404", error.code == 404, str(error.code))
+
     # A two-digit unit used to open the unit of its first digit: 12 -> 1
     for number in (1, 12, 30):
         body, _ = get(f"/api/book?unit={number}")

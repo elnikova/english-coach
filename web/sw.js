@@ -13,7 +13,15 @@ const SHELL = VERSION + '-shell';   // page, styles, script, manifest
 // reason to throw away the vocabulary you could read on the train.
 const DATA = 'coach-data';          // /api responses
 
-const SHELL_PATHS = ['/', '/app.css', '/app.js', '/manifest.json'];
+// The typefaces go into the shell too, or offline the page falls back to
+// whatever the phone has and the words look like another app.
+const FONTS = ['literata-latin-wght-normal', 'literata-latin-ext-wght-normal',
+               'literata-cyrillic-wght-normal', 'literata-cyrillic-ext-wght-normal',
+               'literata-latin-wght-italic',
+               'ibm-plex-sans-latin-wght-normal', 'ibm-plex-sans-latin-ext-wght-normal',
+               'ibm-plex-sans-cyrillic-wght-normal', 'ibm-plex-sans-cyrillic-ext-wght-normal']
+  .map((name) => '/fonts/' + name + '.woff2');
+const SHELL_PATHS = ['/', '/app.css', '/app.js', '/manifest.json', ...FONTS];
 // What is kept offline. /api/review is not cached on its own: the deck is
 // built from /api/words, or every filter would be a separate cache entry.
 const DATA_PATHS = ['/api/stats', '/api/words', '/api/collections',
@@ -186,7 +194,8 @@ self.addEventListener('fetch', (event) => {
   if (request.mode === 'navigate' || url.pathname === '/' || url.pathname === '/index.html') {
     return event.respondWith(shellFirst(request, '/'));
   }
-  if (url.pathname === '/app.css' || url.pathname === '/app.js') {
+  if (url.pathname === '/app.css' || url.pathname === '/app.js'
+      || url.pathname.startsWith('/fonts/')) {
     return event.respondWith(shellFirst(request, url.pathname));
   }
   if (url.pathname.startsWith('/api/')) {

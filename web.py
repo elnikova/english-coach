@@ -44,6 +44,9 @@ STATIC = {"/sw.js": "application/javascript; charset=utf-8",
           "/manifest.json": "application/manifest+json; charset=utf-8",
           "/app.js": "application/javascript; charset=utf-8",
           "/app.css": "text/css; charset=utf-8"}
+# The two typefaces live next to the app, so it looks the same offline
+FONTS = WEB / "fonts"
+FONT_NAME = re.compile(r"/fonts/([a-z0-9-]+\.woff2)")
 MAX_FILES = 8
 # base64 inflates files by about a third, so 10 MB of attachments needs
 # roughly 14 MB of request body.
@@ -689,6 +692,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, page_bytes(), "text/html; charset=utf-8", NO_CACHE)
         if path in STATIC:
             return self._static(path)
+        if font := FONT_NAME.fullmatch(path):
+            file = FONTS / font[1]
+            if not file.is_file():
+                return self._json(404, {"error": "Not found"})
+            # A font file never changes under the same name
+            return self._send(200, file.read_bytes(), "font/woff2",
+                              {"Cache-Control": "public, max-age=31536000, immutable"})
         if path == "/api/assistant/state":
             return self._api(assistant_state)
         if path == "/api/deck":

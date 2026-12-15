@@ -37,19 +37,22 @@
     src: url(/fonts/ibm-plex-sans-cyrillic-ext-wght-normal.woff2) format("woff2");
     unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F; }
 
-  /* A dictionary and an exercise book: cool paper, pen-ink text, the teacher's
-     red and green pens for marking, and one highlighter for the word being
-     learned. */
+  /* Deep violet: the sidebar is the one dark plane, the page stays light so
+     reading is easy, and a bright violet marks whatever can be pressed or is
+     chosen. The book face, the written lines, the red and green pens and the
+     highlighter on the word being learned stay as they were. */
   :root {
     color-scheme: light;
-    --bg: #eef1f3; --panel: #fbfcfd; --ink: #1b2440; --muted: #5e687e;
-    --line: #d5dbe3; --side: #e7ebef; --side-ink: #3a4560; --side-hover: #dce2e9;
-    --accent: #1b2440; --accent-ink: #fbfcfd; --accent-soft: #e3e8ef; --accent-line: #c3cbd8;
-    --me: #1b2440; --ok: #2d7a57; --bad: #c2352b;
+    --bg: #f4f3f8; --panel: #ffffff; --ink: #2a1b54; --muted: #625e7a;
+    --line: #e2e0ec; --side: #2a1b54; --side-ink: #cfc4f2; --side-muted: #9d90c9;
+    --side-hover: #3a2a6e; --side-on: #6d4aff; --side-on-ink: #ffffff;
+    --accent: #6d4aff; --accent-ink: #ffffff; --accent-hover: #5b3fd9;
+    --accent-soft: #efebff; --accent-line: #d4c9ff;
+    --me: #6d4aff; --ok: #2d7a57; --bad: #c2352b;
     --marker: #f2e15c; --marker-top: 55%; --star: #a8810a;
     --shadow: none;
-    --shadow-lg: 0 1px 2px rgba(27,36,64,.08), 0 12px 32px rgba(27,36,64,.13);
-    --r: 6px;
+    --shadow-lg: 0 1px 2px rgba(42,27,84,.06), 0 10px 28px rgba(91,63,217,.12);
+    --r: 8px;
     --serif: "Literata", Georgia, "Times New Roman", serif;
     --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
   }
@@ -57,10 +60,12 @@
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
       color-scheme: dark;
-      --bg: #141a2b; --panel: #1b2235; --ink: #e6eaf2; --muted: #98a2b8;
-      --line: #2c3550; --side: #111727; --side-ink: #b8c1d4; --side-hover: #222a40;
-      --accent: #dce3f0; --accent-ink: #141a2b; --accent-soft: #242d45; --accent-line: #3a4563;
-      --me: #2e3958; --ok: #6cc49a; --bad: #f0786e;
+      --bg: #15122a; --panel: #1e1938; --ink: #ece8f8; --muted: #a59dc4;
+      --line: #2f2852; --side: #0f0b1f; --side-ink: #c9bfea; --side-muted: #8b80b3;
+      --side-hover: #1f1840; --side-on: #a78bfa; --side-on-ink: #15122a;
+      --accent: #a78bfa; --accent-ink: #15122a; --accent-hover: #bba5fc;
+      --accent-soft: #2a2350; --accent-line: #45397a;
+      --me: #3e2f7a; --ok: #6cc49a; --bad: #f0786e;
       --marker: #d9c54a; --marker-top: 80%; --star: #e5c04a;
       --shadow: none; --shadow-lg: 0 16px 44px rgba(0,0,0,.45);
     }
@@ -68,10 +73,12 @@
   /* A choice made with the switch wins over the system setting. */
   :root[data-theme="dark"] {
     color-scheme: dark;
---bg: #141a2b; --panel: #1b2235; --ink: #e6eaf2; --muted: #98a2b8;
-    --line: #2c3550; --side: #111727; --side-ink: #b8c1d4; --side-hover: #222a40;
-    --accent: #dce3f0; --accent-ink: #141a2b; --accent-soft: #242d45; --accent-line: #3a4563;
-    --me: #2e3958; --ok: #6cc49a; --bad: #f0786e;
+    --bg: #15122a; --panel: #1e1938; --ink: #ece8f8; --muted: #a59dc4;
+    --line: #2f2852; --side: #0f0b1f; --side-ink: #c9bfea; --side-muted: #8b80b3;
+    --side-hover: #1f1840; --side-on: #a78bfa; --side-on-ink: #15122a;
+    --accent: #a78bfa; --accent-ink: #15122a; --accent-hover: #bba5fc;
+    --accent-soft: #2a2350; --accent-line: #45397a;
+    --me: #3e2f7a; --ok: #6cc49a; --bad: #f0786e;
     --marker: #d9c54a; --marker-top: 80%; --star: #e5c04a;
     --shadow: none; --shadow-lg: 0 16px 44px rgba(0,0,0,.45);
   }
@@ -88,21 +95,23 @@
   .small { font-size: 13px; }
 
   /* Sidebar */
-  nav { width: 220px; flex: none; background: var(--side); border-right: 1px solid var(--line);
+  nav { width: 224px; flex: none; background: var(--side); border-right: 0;
         display: flex; flex-direction: column; padding: 20px 12px; gap: 2px; color: var(--side-ink); }
-  nav .brand { color: var(--ink); font: 650 19px/1.2 var(--serif); padding: 0 12px 20px; }
-  nav .brand small { display: block; font: 400 12.5px/1.4 var(--sans); color: var(--muted);
+  nav .brand { color: #fff; font: 650 19px/1.2 var(--serif); padding: 0 12px 20px; }
+  nav .brand small { display: block; font: 400 12.5px/1.4 var(--sans); color: var(--side-muted);
                      margin-top: 3px; }
-  nav button { all: unset; cursor: pointer; padding: 8px 12px; border-radius: 4px; font-weight: 500;
+  nav button { all: unset; cursor: pointer; padding: 8px 12px; border-radius: var(--r); font-weight: 500;
                display: flex; justify-content: space-between; align-items: center; transition: background .12s; }
-  nav button:hover { background: var(--side-hover); }
-  nav button.on { background: var(--panel); color: var(--ink); font-weight: 600;
-                  box-shadow: inset 3px 0 0 var(--ink); }
-  nav button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  nav button:hover { background: var(--side-hover); color: #fff; }
+  nav button.on { background: var(--side-on); color: var(--side-on-ink); font-weight: 600; }
+  nav button:focus-visible { outline: 2px solid var(--side-on); outline-offset: 1px; }
   .badge { color: var(--muted); font-size: 12.5px; font-weight: 500; text-align: right;
            font-variant-numeric: tabular-nums; min-width: 22px; }
-  nav button.on .badge { color: var(--ink); }
-  nav .foot { margin-top: auto; font-size: 12px; color: var(--muted); padding: 0 12px; }
+  nav .badge { color: var(--side-muted); }
+  nav button.on .badge { color: var(--side-on-ink); opacity: .85; }
+  nav .foot { margin-top: auto; font-size: 12px; color: var(--side-muted); padding: 0 12px; }
+  nav .foot-link { color: var(--side-muted); }
+  nav .foot-link:hover { color: #fff; }
   .foot-link { background: none; border: 0; padding: 4px 0; margin-top: 6px;
                color: var(--muted); font: inherit; text-decoration: underline;
                text-decoration-style: dotted; cursor: pointer; display: block; }
@@ -349,6 +358,9 @@
   .today { margin-top: auto; padding: 12px 14px; border-radius: var(--r);
            background: var(--panel); border: 1px solid var(--line); }
   nav .today + .foot { margin-top: 14px; }
+  nav .today { background: var(--side-hover); border-color: transparent; }
+  nav .today .t-label, nav .today .t-sub { color: var(--side-muted); }
+  nav .today .t-main { color: #fff; }
   .today .t-label { font-size: 13px; color: var(--muted); font-weight: 500; }
   .today .t-main { color: var(--ink); font-weight: 650; font-size: 15px; margin-top: 4px; }
   .today .t-sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
@@ -359,9 +371,9 @@
   nav .theme button { all: unset; cursor: pointer; flex: 1; padding: 6px 0; border-radius: 4px;
                       text-align: center; font-size: 13px; color: var(--side-ink);
                       transition: background .15s, color .15s; }
-  nav .theme button:hover { color: var(--ink); }
-  nav .theme button.sel { background: var(--panel); color: var(--ink); font-weight: 600; }
-  nav .theme button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  nav .theme button:hover { color: #fff; }
+  nav .theme button.sel { background: var(--side-on); color: var(--side-on-ink); font-weight: 600; }
+  nav .theme button:focus-visible { outline: 2px solid var(--side-on); outline-offset: 1px; }
 
   /* Main */
   main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
@@ -384,7 +396,7 @@
   .btn:hover:not(:disabled) { border-color: var(--accent-line); background: var(--accent-soft); }
   .btn:disabled { opacity: .45; cursor: default; }
   .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
-  .btn.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 84%, var(--muted));
+  .btn.primary:hover:not(:disabled) { background: var(--accent-hover);
                                       border-color: transparent; }
   .btn.link { border: 0; background: none; color: var(--ink); text-decoration: underline;
               text-underline-offset: 3px; text-decoration-color: var(--accent-line); padding: 4px 6px; box-shadow: none; }
@@ -411,7 +423,7 @@
   .grow { flex: 1; min-width: 160px; }
   .chip { background: transparent; color: var(--muted); border: 1px solid var(--line); border-radius: 4px;
           font-size: 12px; font-weight: 500; padding: 2px 8px; white-space: nowrap; }
-  .chip.lvl { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+  .chip.lvl { background: var(--ink); border-color: var(--ink); color: var(--panel); font-weight: 600; }
   .error { color: var(--bad); margin-top: 10px; }
   .empty { text-align: center; color: var(--muted); padding: 48px 10px; }
   .stack { display: flex; flex-direction: column; gap: 14px; }
@@ -422,7 +434,7 @@
                 border: 0; border-bottom: 2px solid transparent; background: none; color: var(--muted);
                 transition: color .12s, border-color .12s; }
   .seg button:hover:not(:disabled):not(.on) { color: var(--ink); border-bottom-color: var(--accent-line); }
-  .seg button.on { color: var(--ink); border-bottom-color: var(--ink); font-weight: 600; }
+  .seg button.on { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
   .seg button:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
   .seg button:disabled { opacity: .3; cursor: default; }
   .seg small { opacity: .7; margin-left: 5px; font-weight: 400; }
@@ -638,16 +650,16 @@
 
   /* Review and quiz */
   .stage { max-width: 640px; margin: 0 auto; text-align: center; }
-  .stage .card { padding: 22px 28px 30px; border-radius: 3px; }
-  #review .stage .card { box-shadow: var(--shadow-lg); border-color: transparent; }
+  .stage .card { padding: 22px 28px 30px; border-radius: 14px; }
+  #review .stage .card { box-shadow: var(--shadow-lg); border-color: transparent;
+                         border-top: 3px solid var(--accent); }
   .stage .term { font-size: 40px; font-weight: 600; line-height: 1.2; }
   .stage .flip .term { font-size: 26px; }
   /* Ukrainian is the interface's language, not the one being learned: it is
      set in the sans, and only the English headword gets the book face. */
   .stage .term:not(:has(.hl)) { font-family: var(--sans); font-weight: 500; letter-spacing: -.01em; }
   .stage .ipa { margin-top: 4px; }
-  #review .rv-top { margin: 0 -28px; padding: 0 28px 14px;
-                    border-bottom: 1.5px solid var(--bad); }
+  #review .rv-top { padding-bottom: 6px; }
   /* The highlighter: a stroke under the lower part of the word, as a learner
      marks it in the book. It is the only use of the yellow. */
   .hl { background: linear-gradient(transparent var(--marker-top), var(--marker) var(--marker-top),
@@ -739,6 +751,7 @@
   @media (max-width: 760px) {
     body { flex-direction: column; }
     nav { width: auto; flex-direction: row; overflow-x: auto; padding: 8px; border-right: 0;
+          scrollbar-color: var(--side-hover) transparent;
           border-bottom: 1px solid var(--line); }
     nav .brand, nav .foot-text { display: none; }
     /* The device check stays reachable on a phone: that is where offline and
@@ -749,7 +762,7 @@
             margin: 0; box-shadow: var(--shadow-lg); }
     nav button { white-space: nowrap; gap: 6px; }
     /* In the strip the open page is marked from below, the way a tab is */
-    nav button.on { background: none; box-shadow: inset 0 -2px 0 var(--ink); border-radius: 0; }
+    nav button.on { background: none; color: #fff; box-shadow: inset 0 -3px 0 var(--side-on); border-radius: 0; }
     nav .theme { margin: 0 0 0 auto; align-self: center; flex: none; }
     nav .theme button { flex: none; padding: 6px 11px; }
     .topbar, .view { padding-left: 16px; padding-right: 16px; }

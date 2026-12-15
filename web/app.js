@@ -409,7 +409,7 @@ function markTheme() {
     b.setAttribute('aria-pressed', on ? 'true' : 'false');
   });
   const bar = document.querySelector('meta[name="theme-color"]');  // the browser bar colour on a phone
-  if (bar) bar.content = now === 'dark' ? '#141a2b' : '#eef1f3';
+  if (bar) bar.content = now === 'dark' ? '#0f0b1f' : '#2a1b54';
 }
 document.querySelectorAll('[data-theme-set]').forEach((b) => b.addEventListener('click', () => {
   const mode = b.dataset.themeSet;

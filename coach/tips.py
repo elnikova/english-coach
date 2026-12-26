@@ -1,27 +1,14 @@
-"""Tips and life hacks: short rules of thumb that save looking things up.
+"""The Tips page: short rules worth keeping at hand.
 
-Not a grammar book. A tip earns its place by being quick to apply while
-speaking or writing, or by naming a mistake Ukrainian speakers really make.
-Everything is written down here, so the page needs no model and no quota.
+What goes in here is decided by Dasha, so nothing is made up to fill it: an
+empty list is a page that says it is empty. Everything is written down in this
+file, so the page needs no model and no quota.
 
+A topic is (key, title, note in Ukrainian, tips).
 A tip is (title, explanation, examples).
 An example is (right, note, wrong): the note is a translation or a remark, and
-wrong is the version to avoid — an empty string when there is nothing to avoid.
+wrong is the version to avoid. Either can be an empty string.
 """
-
-TENSES = []
-
-SMALL_WORDS = []
-
-CALQUES = []
-
-SOUND = []
-
-SPELLING = []
-
-WORK = []
-
-LEARNING = []
 
 GROUPS = []
 

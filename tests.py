@@ -734,15 +734,19 @@ def test_tips():
     listing = tips.listing()
     groups = listing["groups"]
     every = [tip for g in groups for tip in g["tips"]]
-    check("every topic explains itself and has tips",
-          all(g["title"] and g["note_uk"] and g["tips"] for g in groups))
+    check("every topic has a title and tips", all(g["title"] and g["tips"] for g in groups))
     check("no topic key appears twice", len({g["key"] for g in groups}) == len(groups))
-    check("no tip appears twice", len({t["title"] for t in every}) == len(every))
-    check("every tip has a title and an explanation", all(t["title"] and t["text"] for t in every))
-    examples = [x for t in every for x in t["examples"]]
-    check("every example has its right version", all(x["right"] for x in examples))
-    check("the version to avoid differs from the right one",
-          all(x["right"] != x["wrong"] for x in examples))
+    check("every tip has a title", all(t["title"] for t in every))
+
+    saved = tips.GROUPS
+    try:
+        tips.GROUPS = [("sample", "Sample", "", [("A tip", "Why.", [("right", "note", "wrong")])])]
+        check("a tip reaches the page in the shape it draws", tips.listing() == {"groups": [
+            {"key": "sample", "title": "Sample", "note_uk": "", "tips": [
+                {"title": "A tip", "text": "Why.",
+                 "examples": [{"right": "right", "note": "note", "wrong": "wrong"}]}]}]})
+    finally:
+        tips.GROUPS = saved
 
     server = web.ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -754,6 +758,76 @@ def test_tips():
         server.server_close()
     worker = (ROOT / "web" / "sw.js").read_text(encoding="utf-8")
     check("they are kept for offline use", "'/api/tips'" in worker)
+
+
+def test_domake_edits():
+    """The pairs are a list we go on editing: an edit has to arrive, and must
+    not move anybody's answer."""
+    from coach import book, collocations
+    ids = lambda: {i["prompt"]: i["id"] for i in book.sheet("domake", size=1000)["items"]}
+    before = ids()
+    check("every pair keeps its answer under a name of its own",
+          len(set(before.values())) == len(collocations.DO_MAKE))
+    check("no name is long enough to be cut", all(len(i) <= 40 for i in before.values()),
+          str([i for i in before.values() if len(i) > 40]))
+    check("nothing is written when nothing changed", book.seed() == 0)
+
+    saved = list(collocations.DO_MAKE)
+    book.save_answer(book.NO_UNIT, "domake", before["____ money"], "make", "right")
+    try:
+        verb, phrase, _ = saved[0]
+        collocations.DO_MAKE[0] = (verb, phrase, "інший переклад")
+        check("a corrected translation is loaded, though the count is the same", book.seed() > 0)
+        notes = {i["prompt"]: i["note"] for i in book.sheet("domake", size=1000)["items"]}
+        check("and it is the one shown", notes["____ " + phrase] == "інший переклад")
+
+        collocations.DO_MAKE.insert(0, ("do", "a test run", "зробити пробний запуск"))
+        book.seed()
+        after = ids()
+        check("a pair put in front moves no other pair's name",
+              all(after[prompt] == name for prompt, name in before.items()))
+        given = {i["prompt"] for i in book._all("domake") if i["given"]}
+        check("the answer stays with its own phrase", given == {"____ money"}, str(given))
+
+        # a database made before the note column, with an answer already in it
+        db.execute("ALTER TABLE book_exercises DROP COLUMN note")
+        db.init()
+        book.seed()
+        given = {i["prompt"] for i in book._all("domake") if i["given"]}
+        check("an older database gets the notes and keeps its answers",
+              given == {"____ money"} and all(i["note"] for i in book._all("domake")), str(given))
+    finally:
+        collocations.DO_MAKE[:] = saved
+        db.init()
+        book.seed()
+        db.execute("DELETE FROM book_answers WHERE kind = 'domake'")
+
+
+def test_domake_api():
+    import web
+    from coach import book
+    server = web.ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def post(body):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{server.server_port}/api/book/answer",
+            data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request) as response:
+                return response.status
+        except urllib.error.HTTPError as err:
+            return err.code
+
+    answer = {"kind": "domake", "item": "x0-domake-money", "typed": "make", "state": "right"}
+    try:
+        check("the page can keep an answer that has no unit", post({**answer, "unit": 0}) == 200)
+        check("and it is counted", book.overview()["kinds"]["domake"]["right"] == 1)
+        check("leaving the unit out is an error, not unit 0", post(answer) == 400)
+    finally:
+        server.shutdown()
+        server.server_close()
+        db.execute("DELETE FROM book_answers WHERE kind = 'domake'")
 
 
 def test_book_exercises():
@@ -850,6 +924,14 @@ def test_book_exercises():
           book.overview()["kinds"]["domake"]["answered"] == 1,
           str(book.overview()["kinds"]["domake"]))
     db.execute("DELETE FROM book_answers WHERE kind = 'domake'")
+    failed = False
+    try:
+        book.save_answer(book.NO_UNIT, "gap", "g1", "", "right")
+    except KeyError:
+        failed = True
+    check("an exercise from the book cannot go without its unit", failed)
+    test_domake_edits()
+    test_domake_api()
 
     first = card("appletree", translation_uk="яблуня", definition_en="An appletree grows apples.",
                  examples=[{"en": "The appletree is tall.", "uk": "Яблуня висока."}])

@@ -347,7 +347,7 @@ const TITLES = {
   stats: ['Progress', 'How your practice is going and what your vocabulary is made of.'],
   verbs: ['Irregular verbs', 'Grouped by what the forms do, not by the alphabet — '
                              + 'put, cut and shut behave the same, so they sit together.'],
-  tips: ['Tips & life hacks', 'Quick checks and ready phrases for the places where it is easy to slip.'],
+  tips: ['Tips & life hacks', 'Short rules worth keeping at hand.'],
   book: ['Exercises', 'Pick an exercise and practise twenty words at a time.'],
   chat: ['Coach', 'Write or speak in English — the coach replies and corrects your mistakes.'],
   assistant: ['Assistant', 'Describe a task in your own words. It checks the vocabulary first '
@@ -2020,6 +2020,10 @@ function tpExample(x) {
 }
 
 function tpDraw() {
+  // Nothing written yet: a search box over an empty page would only confuse
+  const empty = !tpData.groups.length;
+  document.querySelector('#tips .iv-tools').hidden = empty;
+  if (empty) return $('tp-list').replaceChildren(h('div', {class: 'empty'}, 'No tips here yet.'));
   // Phones type a curly apostrophe, and the tips are written with a straight one
   const query = $('tp-search').value.trim().toLowerCase().replace(/[’‘ʼ`]/g, "'");
   const pick = $('tp-topic');
@@ -2177,7 +2181,9 @@ function bkTyped(item) {
 /** An exercise answered by picking: one of the options, or two of them. */
 function bkPicked(item) {
   const two = bkDrill === 'pick2';
-  const row = h('div', {class: 'bk-row'});
+  // do/make: the two verbs stand where the gap is, so the line reads as the phrase
+  const phrase = bkDrill === 'domake' ? item.prompt.replace(/^_+ /, '') : '';
+  const row = h('div', {class: 'bk-row' + (phrase ? ' bk-dm' : '')});
   const chosen = new Set();
   const buttons = [];
   const verdict = h('span', {class: 'bk-verdict'});
@@ -2193,7 +2199,12 @@ function bkPicked(item) {
       if (answers.includes(button.dataset.value)) button.classList.add('bk-correct');
       else if (chosen.has(button.dataset.value)) button.classList.add('bk-chosen');
     }
-    verdict.replaceChildren(state === 'right' ? '✓'
+    // The right verb is already lit up in a do/make line: naming it again is for
+    // a screen reader, and the voice says the whole phrase
+    if (phrase) verdict.replaceChildren(state === 'right' ? '✓' : '✗',
+      h('span', {class: 'vh'}, ` ${item.answer} ${phrase}`),
+      speakButton(`${item.answer} ${phrase}`));
+    else verdict.replaceChildren(state === 'right' ? '✓'
       : h('span', {}, '✗ ', h('b', {}, answers.join(two ? ' · ' : ''))));
     note.textContent = item.note || '';
     if (!item.given || item.given.state !== state) bkKeep(item, state, typed);
@@ -2220,10 +2231,14 @@ function bkPicked(item) {
                                 onclick: () => pick(option)}, option);
     buttons.push(button);
   }
-  if (item.prompt) row.append(h('p', {class: 'bk-prompt'}, item.prompt));
+  if (item.prompt && !phrase) row.append(h('p', {class: 'bk-prompt'}, item.prompt));
   // Whole sentences need a line each; two short words sit side by side.
   const short = item.options.every((o) => o.length < 14);
-  row.append(h('div', {class: 'bk-options' + (two || short ? ' bk-two' : '')}, ...buttons),
+  if (phrase) row.append(
+    h('div', {class: 'bk-verbs', role: 'group', 'aria-label': `do or make: ${phrase}`}, ...buttons),
+    h('p', {class: 'bk-prompt'}, phrase),
+    h('div', {class: 'bk-answer', role: 'status'}, verdict, note));
+  else row.append(h('div', {class: 'bk-options' + (two || short ? ' bk-two' : '')}, ...buttons),
     h('div', {class: 'bk-answer'}, verdict, note));
   if (item.given) {
     for (const value of (item.given.typed || '').split(', ')) {
@@ -2289,7 +2304,7 @@ function bkDrawSheet() {
   }
   const draw = ['choose', 'pick2', 'domake'].includes(bkDrill) ? bkPicked : bkTyped;
   blocks.push(items.length
-    ? h('div', {class: 'card'}, h('div', {class: 'bk-rows'}, ...items.map(draw)))
+    ? h('div', {class: 'card'}, h('div', {class: 'bk-rows' + (bkDrill === 'domake' ? ' bk-dms' : '')}, ...items.map(draw)))
     : h('div', {class: 'empty'}, 'Nothing to practise here yet.'));
   $('bk-list').replaceChildren(...blocks);
   bkDrawProgress();

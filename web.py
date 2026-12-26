@@ -477,8 +477,8 @@ def book_answer(data):
     """Keep one answer to one exercise. The app checks it against the answer it
     was given with the exercise; this is the copy that outlasts the sheet."""
     try:
-        unit = int(data.get("unit", 0))
-    except (TypeError, ValueError):
+        unit = int(data["unit"])
+    except (KeyError, TypeError, ValueError):
         raise ApiError(400, "A unit is needed") from None
     kind, item = str(data.get("kind", "")), str(data.get("item", ""))
     state, typed = str(data.get("state", "")), str(data.get("typed", ""))

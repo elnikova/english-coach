@@ -17,6 +17,7 @@ book, a sheet of twenty at a go. Two kinds are built from her cards:
 import json
 import random
 import re
+from contextlib import closing
 
 from coach import book_data, collocations, db, irregular
 
@@ -106,17 +107,22 @@ STORED = ("choose", "pick2", "puzzle", "domake")   # written down, not derived f
 # Everything here is held in one table, and a row says which unit of the book
 # it came from. The do/make pairs come from no unit, so they are filed under 0.
 NO_UNIT = 0
+GAP = "____ "           # stands for the verb in front of a do/make phrase
 
 
-def _key(unit: int, kind: str, position: int) -> str:
+def _key(unit: int, kind: str, position: int, prompt: str) -> str:
     """An exercise's name for an answer. Built from where it sits in the book,
-    not from a row number, so correcting the data file keeps the answers."""
+    not from a row number, so correcting the data file keeps the answers.
+    The do/make list is ours and grows, so there a position would hand one
+    pair's answer to its neighbour: the phrase itself is the name."""
+    if kind == "domake":
+        return f"x{unit}-{kind}-{prompt.removeprefix(GAP)}"
     return f"x{unit}-{kind}-{position}"
 
 
 def seed() -> int:
     """Copy the book's exercises into the database, replacing what is there.
-    Cheap and idempotent: it runs when the count no longer matches."""
+    Cheap and idempotent: it writes only when something in them differs."""
     rows = []
     for unit, stem, options, right in book_data.CHOOSE:
         rows.append((unit, "choose", stem, options, options[right], ""))
@@ -126,22 +132,26 @@ def seed() -> int:
     for unit, sentence, answer in book_data.PUZZLE:
         rows.append((unit, "puzzle", sentence, [], answer, ""))
     for verb, phrase, uk in collocations.DO_MAKE:
-        rows.append((NO_UNIT, "domake", f"____ {phrase}", ["do", "make"], verb, uk))
+        rows.append((NO_UNIT, "domake", GAP + phrase, ["do", "make"], verb, uk))
 
-    have = db.query("SELECT COUNT(*) n FROM book_exercises")[0]["n"]
-    if have == len(rows):
-        return 0
-    db.execute("DELETE FROM book_exercises")
-    position = {}
+    position, wanted = {}, []
     for unit, kind, prompt, options, answer, note in rows:
         position[(unit, kind)] = position.get((unit, kind), 0) + 1
-        db.execute(
-            "INSERT INTO book_exercises (unit, kind, position, prompt, options, answer, note) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (unit, kind, position[(unit, kind)], prompt,
-             json.dumps(options, ensure_ascii=False),
-             json.dumps(answer, ensure_ascii=False) if kind == "pick2" else answer, note))
-    return len(rows)
+        wanted.append((unit, kind, position[(unit, kind)], prompt,
+                       json.dumps(options, ensure_ascii=False),
+                       json.dumps(answer, ensure_ascii=False) if kind == "pick2" else answer,
+                       note))
+
+    columns = "unit, kind, position, prompt, options, answer, note"
+    # One transaction: a restart in the middle must not leave half the exercises
+    with closing(db.connect()) as conn, conn:
+        have = [tuple(row) for row in conn.execute(f"SELECT {columns} FROM book_exercises")]
+        if sorted(have) == sorted(wanted):
+            return 0
+        conn.execute("DELETE FROM book_exercises")
+        conn.executemany(
+            f"INSERT INTO book_exercises ({columns}) VALUES (?, ?, ?, ?, ?, ?, ?)", wanted)
+    return len(wanted)
 
 
 def _answers() -> dict:
@@ -176,7 +186,7 @@ def _generated(kind: str) -> list[dict]:
 
 def _stored(kind: str) -> list[dict]:
     """The book's own exercises of one kind, as they were read off the page."""
-    return [{"id": _key(row["unit"], kind, row["position"]), "unit": row["unit"],
+    return [{"id": _key(row["unit"], kind, row["position"], row["prompt"]), "unit": row["unit"],
              "prompt": row["prompt"], "options": json.loads(row["options"] or "[]"),
              "answer": json.loads(row["answer"]) if kind == "pick2" else row["answer"],
              "note": row["note"]}
@@ -237,7 +247,7 @@ def sheet(kind: str, size: int = SHEET) -> dict:
 def save_answer(number: int, kind: str, item: str, typed: str, state: str) -> None:
     """Keep one answer. Answering again replaces it, so a second time through
     is a fresh result rather than a second row."""
-    if number != NO_UNIT and number not in BY_UNIT:
+    if number not in BY_UNIT and not (number == NO_UNIT and kind == "domake"):
         raise KeyError(number)
     if kind not in KINDS or state not in ("right", "wrong", "shown"):
         raise ValueError(kind if kind not in KINDS else state)

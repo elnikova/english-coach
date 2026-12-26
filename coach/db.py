@@ -898,19 +898,6 @@ def delete_example(word_id: int, index: int) -> list | None:
     return examples
 
 
-def add_light_word(entry: dict, level: str, category: str) -> int | None:
-    """A short card for a related word: the term, its part of speech, a translation.
-    The rest — transcription, examples — can be filled in later in one request."""
-    term = (entry.get("term") or "").strip()
-    if not term or find_word(term):
-        return None
-    return _insert_word(
-        "INSERT INTO words (term, term_key, transcription, part_of_speech, forms, translation,"
-        " definition, level, category, examples, family, synonyms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-        (term, normalize_term(term), "", entry.get("part_of_speech", ""), "",
-         entry.get("translation_uk", ""), "", level, category, "[]", "[]", "[]"))
-
-
 def rename_word(word_id: int, term: str) -> None:
     """Rename a card: the lookup key is updated along with the term."""
     execute("UPDATE words SET term = ?, term_key = ? WHERE id = ?",

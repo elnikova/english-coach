@@ -21,6 +21,12 @@ class LlmError(RuntimeError):
     """A model error carrying a message the user can understand."""
 
 
+class QuotaError(LlmError):
+    """The request limit of the key is used up. Callers that go on asking
+    (the background filler) must tell this apart from a failure of one
+    request, and do it by type: the message is for people and may change."""
+
+
 def provider() -> str:
     """The provider from .env; if unset, worked out from the key that is present."""
     name = (os.getenv("COACH_PROVIDER") or "").strip().lower()
@@ -55,7 +61,7 @@ def chat_reply(system: str, history: list[dict]) -> str:
     except LlmError:
         raise
     except Exception as error:
-        raise LlmError(_friendly(error)) from error
+        raise _wrap(error) from error
     raise LlmError(f"Unknown provider “{name}”. Set gemini or anthropic in your .env file.")
 
 
@@ -75,21 +81,26 @@ def agent_reply(system: str, history: list[dict], tools: list, max_calls: int = 
     except LlmError:
         raise
     except Exception as error:
-        raise LlmError(_friendly(error)) from error
+        raise _wrap(error) from error
 
 
-def generate_json(system: str, parts: list[dict], schema: dict, max_tokens: int = 32000) -> dict:
-    """parts: [{"text": ...}] or [{"mime": "image/png", "data": <base64>}] ⇒ an answer matching the schema."""
+def generate_json(system: str, parts: list[dict], schema: dict, max_tokens: int = 32000,
+                  long: bool = False) -> dict:
+    """parts: [{"text": ...}] or [{"mime": "image/png", "data": <base64>}] ⇒ an answer matching the schema.
+
+    long: a heavy request, such as a lesson from a whole PDF (Gemini). It gets
+    LESSON_TIMEOUT instead of TIMEOUT, and when it times out it is not sent to
+    another model. Said here, not guessed from the two limits, which .env may set equal."""
     name = provider()
     try:
         if name == "gemini":
-            return _gemini_json(system, parts, schema, max_tokens)
+            return _gemini_json(system, parts, schema, max_tokens, long)
         if name == "anthropic":
             return _anthropic_json(system, parts, schema, max_tokens)
     except LlmError:
         raise
     except Exception as error:
-        raise LlmError(_friendly(error)) from error
+        raise _wrap(error) from error
     raise LlmError(f"Unknown provider “{name}”. Set gemini or anthropic in your .env file.")
 
 
@@ -102,7 +113,7 @@ def list_models() -> list[str]:
     except LlmError:
         raise
     except Exception as error:
-        raise LlmError(_friendly(error)) from error
+        raise _wrap(error) from error
 
 
 def best_model(names: list[str]) -> str:
@@ -119,7 +130,12 @@ def _gemini_client():
     client = _clients.get("gemini:" + key)
     if client is None:
         from google import genai
-        client = genai.Client(api_key=key)
+        from google.genai import types
+        # Without a limit a request the service has accepted but never answers
+        # holds the button on "Looking…" for good: under heavy load Gemini does
+        # exactly that with the longer requests, while short ones get a 503.
+        client = genai.Client(api_key=key,
+                              http_options=types.HttpOptions(timeout=TIMEOUT * 1000))
         _clients["gemini:" + key] = client
     return client
 
@@ -166,6 +182,26 @@ def _pick_model(names: list[str]) -> str:
 BUSY_WAITS = (2, 5)  # pauses before retrying when the service is overloaded
 
 
+def _seconds(name: str, default: int) -> int:
+    """A time limit from .env. A mistyped value must not stop the app from starting."""
+    raw = (os.getenv(name) or "").strip()
+    try:
+        value = int(raw) if raw else default
+    except ValueError:
+        print(f"{name}={raw} is not a number of seconds — using {default}.")
+        return default
+    return max(10, value)
+
+
+# How long one request may take. A reply, a card or a check answers within a
+# minute; a lesson from a whole PDF writes up to 32 000 tokens and needs longer.
+TIMEOUT = _seconds("COACH_TIMEOUT", 60)
+LESSON_TIMEOUT = _seconds("COACH_LESSON_TIMEOUT", 300)
+# How many models one request may go through. Each is a request of its own,
+# and the ranking puts pro models last: the cheap ones are the ones to try.
+MAX_MODELS = 4
+
+
 def _is_missing(text: str) -> bool:
     return "not found" in text or "404" in text or "not supported" in text
 
@@ -176,58 +212,103 @@ def _is_busy(text: str) -> bool:
                ("503", "500", "unavailable", "overloaded", "high demand", "internal error"))
 
 
-def _available(client, exclude: list[str]) -> str:
-    """The most suitable available model, apart from the ones listed."""
-    return _pick_model([n for n in _gemini_names(client) if n not in exclude])
+def _is_spent(text: str) -> bool:
+    """The free request limit of this model is used up."""
+    return "429" in text or "resource_exhausted" in text or "quota" in text
 
 
-def _gemini_generate(contents, config):
-    """A Gemini request: picks an available model and waits out temporary failures."""
+def _is_timeout(text: str) -> bool:
+    """No answer in time. Waiting and asking the same model again would only
+    wait as long again, so this goes straight to another model."""
+    return any(word in text for word in ("timed out", "timeout", "deadline"))
+
+
+def _available(names: list[str], exclude: list[str]) -> str:
+    """The most suitable of the key's models, apart from the ones listed."""
+    return _pick_model([n for n in names if n not in exclude])
+
+
+GIVE_UP = {
+    "spent": ("Every Gemini model on this key is out of free requests for now"
+              " (the free tier allows a few requests a minute and about 20 a day per model)."
+              " Try again later or tomorrow."),
+    "slow": ("Gemini did not answer within {seconds} seconds — it is overloaded right now."
+             " Try again in a few minutes."),
+    "busy": "Gemini servers are busy right now. Try again in a few minutes.",
+}
+
+
+def _gemini_generate(contents, config, long: bool = False):
+    """A Gemini request: picks an available model and works round temporary failures.
+
+    A busy model is asked again after a short pause; one that is out of free
+    requests, too slow to answer, or not offered to this key hands over to the
+    next best model at once, up to MAX_MODELS in all. If none can answer, the
+    message says why. long: a heavy request, sent with LESSON_TIMEOUT."""
+    seconds = LESSON_TIMEOUT if long else TIMEOUT
     client = _gemini_client()
+    names = None                 # the key's models, asked for once per request
     wanted = model_name()
     model = _resolved.get(wanted, wanted)
     tried = [model]              # models already tried in this request
     waits = list(BUSY_WAITS)     # pauses left for the current model
+    seen = set()                 # what went wrong, to explain it at the end
 
     while True:
         try:
             return client.models.generate_content(model=model, contents=contents, config=config)
         except Exception as error:
             text = str(error).lower()
+            if _is_spent(text):
+                reason = "spent"
+            elif _is_timeout(text):
+                reason = "slow"
+            elif _is_missing(text):
+                reason = "missing"
+            elif _is_busy(text):
+                if waits:
+                    pause = waits.pop(0)
+                    print(f"Gemini is busy, retrying in {pause}s…")
+                    time.sleep(pause)
+                    continue
+                reason = "busy"
+            else:
+                raise
+            seen.add(reason)
 
-            if _is_missing(text) and len(tried) == 1:
-                picked = _available(client, tried)
-                if not picked:
+            # A refusal comes back at once, so up to MAX_MODELS are worth a
+            # try. A busy model or a slow short request costs up to a minute,
+            # so only three are asked. A long request that timed out has
+            # already taken minutes: asking another model would double that,
+            # with the same heavy request, so it gives up at once.
+            if reason == "slow" and long:
+                limit = 1
+            elif reason in ("slow", "busy"):
+                limit = 3
+            else:
+                limit = MAX_MODELS
+            if len(tried) >= limit:
+                picked = ""
+            else:
+                if names is None:
+                    names = _gemini_names(client)
+                picked = _available(names, tried)
+            if not picked:
+                if seen == {"missing"}:
                     raise LlmError(
                         f"Model “{model}” is not available, and there are no other models for this key.") from error
+                worst = next(r for r in ("spent", "slow", "busy") if r in seen)
+                kind = QuotaError if worst == "spent" else LlmError
+                raise kind(GIVE_UP[worst].format(seconds=seconds)) from error
+            if reason == "missing" and len(tried) == 1:
                 print(f"Model “{model}” is not available — using “{picked}” instead.")
                 print(f"To silence this notice, put this in .env:  COACH_MODEL={picked}")
                 _resolved[wanted] = picked
-                model = picked
-                tried.append(picked)
-                continue
-
-            if not _is_busy(text):
-                raise
-
-            if waits:
-                pause = waits.pop(0)
-                print(f"Gemini is busy, retrying in {pause}s…")
-                time.sleep(pause)
-                continue
-
-            picked = _available(client, tried) if len(tried) < 3 else ""
-            if picked:
-                print(f"Model “{model}” is overloaded — trying “{picked}”.")
-                model = picked
-                tried.append(picked)
-                waits = list(BUSY_WAITS)
-                continue
-
-            raise LlmError(
-                "Gemini servers are busy right now. Try again in a minute"
-                " or set another model in .env (list them with: python models.py)."
-            ) from error
+            else:
+                print(f"Model “{model}” failed ({reason}) — trying “{picked}”.")
+            model = picked
+            tried.append(picked)
+            waits = list(BUSY_WAITS)
 
 
 def _gemini_chat(system: str, history: list[dict]) -> str:
@@ -263,8 +344,10 @@ def _gemini_agent(system: str, history: list[dict], tools: list, max_calls: int)
                    "without finishing. Ask for a smaller batch.")
 
 
-def _gemini_json(system: str, parts: list[dict], schema: dict, max_tokens: int) -> dict:
+def _gemini_json(system: str, parts: list[dict], schema: dict, max_tokens: int,
+                 long: bool = False) -> dict:
     from google.genai import types
+    seconds = LESSON_TIMEOUT if long else TIMEOUT
     response = _gemini_generate(
         [types.Content(role="user", parts=_gemini_parts(parts))],
         types.GenerateContentConfig(
@@ -272,7 +355,9 @@ def _gemini_json(system: str, parts: list[dict], schema: dict, max_tokens: int) 
             response_mime_type="application/json",
             response_schema=schema,
             max_output_tokens=max_tokens,
-        ))
+            # Overrides the client's limit for this one request
+            http_options=types.HttpOptions(timeout=seconds * 1000),
+        ), long)
     text = (response.text or "").strip()
     if not text:
         candidates = getattr(response, "candidates", None)
@@ -347,12 +432,26 @@ def _parse_json(text: str) -> dict:
     return data
 
 
+def _is_quota(error: Exception) -> bool:
+    """The service refused because the key's request limit is used up."""
+    text = str(error)
+    low = text.lower()
+    return "429" in text or "resource_exhausted" in low or "quota" in low or "rate limit" in low
+
+
+def _wrap(error: Exception) -> LlmError:
+    """An SDK error as an LlmError in plain words; a used-up limit as a QuotaError."""
+    kind = QuotaError if _is_quota(error) else LlmError
+    return kind(_friendly(error))
+
+
 def _friendly(error: Exception) -> str:
     text = str(error)
     low = text.lower()
-    if "429" in text or "resource_exhausted" in low or "quota" in low or "rate limit" in low:
-        return ("Free request limit reached. Wait a minute and try again"
-                " (the Gemini free tier limits requests per minute and per day).")
+    if _is_quota(error):
+        return ("Free request limit reached. Wait a minute and try again — or, if the"
+                " daily limit is used up, tomorrow (the Gemini free tier limits requests"
+                " per minute and per day).")
     if "api key" in low or "api_key" in low or "401" in text or "403" in text or "permission" in low:
         return "The key was rejected. Check the key in your .env file."
     if "503" in text or "unavailable" in low or "overloaded" in low or "high demand" in low:
@@ -361,7 +460,10 @@ def _friendly(error: Exception) -> str:
     if "not found" in low or "404" in text:
         return (f"Model “{model_name()}” is not available for your key."
                 " Run python models.py to see the available models.")
-    if "deadline" in low or "timeout" in low or "connection" in low:
+    if _is_timeout(low):
+        return ("The model did not answer in time."
+                " It is probably overloaded — try again in a minute.")
+    if "connection" in low:
         return "No connection to the service. Check your internet and try again."
     # Anything unrecognised stays in the terminal. The SDK's own text can carry
     # a request URL or a local path, and the browser is not the place for that.

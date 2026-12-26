@@ -2,39 +2,39 @@
      the answer written on the line; IBM Plex Sans for the interface and the
      Ukrainian. Both are served from /fonts, so offline looks the same. */
   @font-face { font-family: "Literata"; font-style: normal; font-weight: 200 900; font-display: swap;
-    src: url(/fonts/literata-latin-wght-normal.woff2) format("woff2");
+    src: url(fonts/literata-latin-wght-normal.woff2) format("woff2");
     unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
                    U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
                    U+2212, U+2215, U+FEFF, U+FFFD; }
   @font-face { font-family: "Literata"; font-style: normal; font-weight: 200 900; font-display: swap;
-    src: url(/fonts/literata-latin-ext-wght-normal.woff2) format("woff2");
+    src: url(fonts/literata-latin-ext-wght-normal.woff2) format("woff2");
     unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304,
                    U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB,
                    U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF; }
   @font-face { font-family: "Literata"; font-style: normal; font-weight: 200 900; font-display: swap;
-    src: url(/fonts/literata-cyrillic-wght-normal.woff2) format("woff2");
+    src: url(fonts/literata-cyrillic-wght-normal.woff2) format("woff2");
     unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
   @font-face { font-family: "Literata"; font-style: normal; font-weight: 200 900; font-display: swap;
-    src: url(/fonts/literata-cyrillic-ext-wght-normal.woff2) format("woff2");
+    src: url(fonts/literata-cyrillic-ext-wght-normal.woff2) format("woff2");
     unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F; }
   @font-face { font-family: "Literata"; font-style: italic; font-weight: 200 900; font-display: swap;
-    src: url(/fonts/literata-latin-wght-italic.woff2) format("woff2");
+    src: url(fonts/literata-latin-wght-italic.woff2) format("woff2");
     unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+2000-206F, U+FEFF, U+FFFD; }
   @font-face { font-family: "IBM Plex Sans"; font-style: normal; font-weight: 100 700; font-display: swap;
-    src: url(/fonts/ibm-plex-sans-latin-wght-normal.woff2) format("woff2");
+    src: url(fonts/ibm-plex-sans-latin-wght-normal.woff2) format("woff2");
     unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
                    U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
                    U+2212, U+2215, U+FEFF, U+FFFD; }
   @font-face { font-family: "IBM Plex Sans"; font-style: normal; font-weight: 100 700; font-display: swap;
-    src: url(/fonts/ibm-plex-sans-latin-ext-wght-normal.woff2) format("woff2");
+    src: url(fonts/ibm-plex-sans-latin-ext-wght-normal.woff2) format("woff2");
     unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304,
                    U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB,
                    U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF; }
   @font-face { font-family: "IBM Plex Sans"; font-style: normal; font-weight: 100 700; font-display: swap;
-    src: url(/fonts/ibm-plex-sans-cyrillic-wght-normal.woff2) format("woff2");
+    src: url(fonts/ibm-plex-sans-cyrillic-wght-normal.woff2) format("woff2");
     unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
   @font-face { font-family: "IBM Plex Sans"; font-style: normal; font-weight: 100 700; font-display: swap;
-    src: url(/fonts/ibm-plex-sans-cyrillic-ext-wght-normal.woff2) format("woff2");
+    src: url(fonts/ibm-plex-sans-cyrillic-ext-wght-normal.woff2) format("woff2");
     unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F; }
 
   /* Deep violet: the sidebar is the one dark plane, the page stays light so
@@ -180,11 +180,13 @@
 /* Irregular verbs. One grid for the whole group, so the three forms line up
    down the page and the eye can compare them — which is the only reason to
    print them as a table at all. */
+/* The search and the pattern list share one row, and wrap on a phone */
+.iv-tools { margin-bottom: 16px; gap: 10px; }
+  .iv-tools input { flex: 1 1 220px; max-width: 360px; }
+  .iv-tools select { flex: 0 1 auto; }
 .iv-group { padding-bottom: 6px; }
   .iv-table { display: grid; grid-template-columns:
                 max-content max-content max-content minmax(0, 1fr); }
-  .iv-table.iv-practise { grid-template-columns:
-                max-content max-content max-content minmax(0, 1fr) max-content max-content; }
   .iv-row { display: grid; grid-column: 1 / -1; gap: 10px; align-items: center;
             grid-template-columns: subgrid; padding: 7px 2px;
             border-top: 1px solid var(--line); }
@@ -196,63 +198,51 @@
      column of its own: one in ten verbs has one and an empty column is worse. */
   .iv-note { grid-column: 1 / -1; color: var(--muted); font-size: 12.5px;
              padding-left: 2px; margin-top: -2px; }
-  /* Already a card in the vocabulary: a dot, not a word — the row is narrow */
-  .iv-known .iv-base::before { content: '•'; color: var(--accent);
-                               margin-right: 6px; }
-  .iv-table input[type=text] { width: 7em; min-width: 72px; padding: 5px 4px 3px;
-              min-height: 38px; border: 0; border-bottom: 1.5px solid var(--muted); border-radius: 0;
-              background: transparent; box-shadow: none; font: 400 17px/1.3 var(--serif); }
-  .iv-table input:disabled { opacity: 1; color: var(--ink); }
-  .iv-verdict { font-weight: 700; font-size: 13px; white-space: nowrap; }
-  .iv-right .iv-verdict { color: var(--ok); }
-  .iv-wrong .iv-verdict { color: var(--bad); }
-  .iv-looked .iv-verdict { color: var(--muted); font-weight: 600; }
-  .iv-wrong input { border-color: var(--bad); color: var(--bad) !important; }
-  .iv-right input { border-color: var(--ok); color: var(--ok) !important; }
-  .iv-row .wu-eye { justify-self: end; }
   /* Narrow screens cannot hold four columns, and a browser without subgrid
      would stack every cell. Both fall back to the same flow: the three forms
      read as one line, go — went — gone, with the translation under them. */
   @media (max-width: 720px) {
-    .iv-table, .iv-table.iv-practise { display: block; }
+    .iv-table { display: block; }
     .iv-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
     .iv-form::before { content: '— '; color: var(--muted); }
     .iv-uk { order: 10; flex: 1 1 100%; }
     .iv-note { order: 20; flex: 1 1 100%; }
-    .iv-verdict, .iv-row .wu-eye { order: 5; margin-left: auto; }
-    .iv-table input[type=text] { width: 6em; min-width: 66px; }
   }
   @supports not (grid-template-columns: subgrid) {
-    .iv-table, .iv-table.iv-practise { display: block; }
+    .iv-table { display: block; }
     .iv-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
     .iv-form::before { content: '— '; color: var(--muted); }
     .iv-uk { order: 10; flex: 1 1 100%; }
     .iv-note { order: 20; flex: 1 1 100%; }
-    .iv-verdict, .iv-row .wu-eye { order: 5; margin-left: auto; }
   }
 
 
-/* Book exercises. The unit grid is the table of contents; inside a unit every
-   answer is typed, so the row is a sentence with a box under it rather than a
-   table — a gap-fill sentence is too long to share a line on a phone. */
-.bk-units { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); }
-  .bk-unit { display: flex; flex-direction: column; gap: 5px; text-align: left;
-             padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r);
+/* Book exercises. The first screen is the choice of exercise: five cards,
+   each saying what it asks and how far it has got. Inside a sheet every
+   answer is a sentence with a box under it rather than a table row — a
+   gap-fill sentence is too long to share a line on a phone. */
+.bk-kinds { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); }
+  .bk-kind { display: flex; flex-direction: column; gap: 6px; text-align: left;
+             padding: 16px 18px; border: 1px solid var(--line); border-radius: var(--r);
              background: var(--panel); color: inherit; font: inherit; cursor: pointer; }
-  .bk-unit:hover { border-color: var(--accent); }
-  .bk-unit b { font: 600 17px/1.3 var(--serif); }
-  .bk-done { border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
-  .bk-bar { height: 3px; border-radius: 0; background: var(--line); overflow: hidden;
-            margin-top: 3px; }
-  .bk-bar i { display: block; height: 100%; background: var(--accent); }
-  .bk-marks { display: flex; flex-wrap: wrap; gap: 4px 8px; margin-top: 3px; }
-  .bk-mark { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .bk-kind:hover:not(:disabled) { border-color: var(--accent); }
+  .bk-kind:disabled { cursor: default; opacity: .55; }
+  .bk-kind b { font: 600 19px/1.3 var(--serif); }
+  .bk-count { margin-top: auto; padding-top: 6px; color: var(--accent); font-size: 13px;
+              font-weight: 600; font-variant-numeric: tabular-nums; }
+.bk-top { justify-content: space-between; gap: 10px; margin-bottom: 14px; }
+  .bk-top[hidden] { display: none; }
+  .bk-top #bk-progress { margin-left: auto; font-variant-numeric: tabular-nums; }
+.bk-title { margin: 0 0 4px; }
 
-/* The word bank is the book's own crutch: the twenty words of the unit, with
+/* The word bank is the book's own crutch: the words of the sheet, with
    the ones already placed struck through so the choice narrows as she goes. */
 .bk-words { display: flex; flex-wrap: wrap; gap: 6px 10px; }
-  .bk-word { padding: 1px 2px; font: 500 16px/1.4 var(--serif); }
-  .bk-used { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--bad); }
+  .bk-word { padding: 1px 4px; border: 0; border-radius: 4px; background: none;
+             color: var(--ink); font: 500 16px/1.4 var(--serif); cursor: pointer; }
+  .bk-word:hover { background: var(--accent-soft); }
+  .bk-used { color: var(--muted); text-decoration: line-through 2px; text-decoration-color: var(--bad); }
+  .bk-arrow { color: var(--muted); }
 
 .bk-rows { display: flex; flex-direction: column; }
   .bk-row { padding: 11px 2px; border-top: 1px solid var(--line); }
@@ -265,6 +255,24 @@
               padding: 6px 4px 3px; min-height: 40px; border: 0; border-bottom: 1.5px solid var(--muted); border-radius: 0;
               background: transparent; box-shadow: none; font: 400 17px/1.3 var(--serif); }
   .bk-answer .wu-eye { margin-left: auto; }
+  /* The gap-fill box sits in the sentence itself, on the line where the word was */
+  .bk-prompt input.bk-inline { display: inline-block; width: 8.5em; min-width: 0; min-height: 0;
+              margin: 0 3px; padding: 0 3px 1px; vertical-align: baseline; border: 0;
+              border-bottom: 1.5px solid var(--muted); border-radius: 0; background: transparent;
+              box-shadow: none; color: var(--ink); font: 500 17px/1.3 var(--serif); }
+  .bk-prompt input.bk-inline:focus { outline: none; border-bottom-color: var(--accent);
+              background: var(--accent-soft); }
+  .bk-prompt input.bk-inline:disabled { opacity: 1; }
+  .bk-wrong .bk-prompt input.bk-inline { border-color: var(--bad); color: var(--bad); }
+  .bk-right .bk-prompt input.bk-inline { border-color: var(--ok); color: var(--ok); }
+  /* With the box in the sentence, Show and the verdict share its line */
+  .bk-row-inline { display: flex; align-items: baseline; gap: 6px 16px; }
+  .bk-row-inline .bk-prompt { flex: 1 1 auto; margin: 0; }
+  .bk-row-inline .bk-answer { flex: 0 1 auto; max-width: 45%; justify-content: flex-end; }
+  @media (max-width: 560px) {
+    .bk-row-inline { flex-wrap: wrap; }
+    .bk-row-inline .bk-answer { max-width: none; flex: 1 1 100%; }
+  }
   .bk-answer input:disabled { opacity: 1; color: var(--ink); }
   .bk-verdict { font-weight: 700; font-size: 13px; }
   .bk-hint { margin: -4px 0 10px; }
@@ -295,7 +303,6 @@
   /* On a phone the box takes the rest of the line beside Show rather than a
      line of its own: twenty exercises, and a spare row each is a long scroll. */
   @media (max-width: 560px) {
-    .bk-units { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
     .bk-answer input[type=text] { flex: 1 1 8em; width: auto; min-width: 0; }
     /* The box already takes the free space here, so Show must not also claim
        it: an auto margin would push the button onto a line of its own. */
@@ -305,39 +312,86 @@
   }
 
 
-/* Statistics. The chart is forty-odd rectangles rather than a charting
+/* Statistics. The calendar is fifty-six squares rather than a charting
    library: the page has to open with the laptop off, like the rest. */
-.st-nums { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
-  .st-num { padding: 2px 0; }
-  .st-n { font: 600 30px/1.1 var(--serif); font-variant-numeric: lining-nums; }
-  .st-l { color: var(--muted); font-size: 13px; margin-top: 2px; }
-  .st-note { margin-top: 2px; }
-  .st-chart { margin-top: 4px; }
-  .st-bars { display: flex; align-items: flex-end; gap: 3px; height: 130px; }
-  .st-bar { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column;
-            justify-content: flex-end; height: 100%; }
-  .st-stack { display: flex; flex-direction: column-reverse; justify-content: flex-start;
-              height: 100%; border-radius: 1px; overflow: hidden; }
-  .st-part { display: block; width: 100%; min-height: 2px; }
-  .st-done { background: var(--accent); }
-  .st-off { background: color-mix(in srgb, var(--accent) 45%, transparent); }
-  .st-warm { background: var(--ok); }
-  .st-empty .st-stack { background: var(--line); height: 2px; align-self: flex-end; }
-  /* Only every seventh tick is drawn, or fifty-six letters turn into a smudge */
-  .st-tick { color: var(--muted); font-size: 10px; text-align: center; margin-top: 4px;
-             overflow: hidden; }
-  .st-bar:not(:nth-child(7n+1)) .st-tick { visibility: hidden; }
-  .st-key { gap: 14px; margin-top: 10px; color: var(--muted); font-size: 12.5px;
-            flex-wrap: wrap; }
-  .st-key i { display: inline-block; width: 10px; height: 10px; border-radius: 3px;
-              margin-right: 5px; vertical-align: -1px; }
+#st-body { display: flex; flex-direction: column; gap: 14px; }
+  #st-body > .card { margin: 0; }
+  .st-kicker { color: var(--muted); font-size: 13px; font-weight: 500; }
+  .st-big { font: 600 26px/1.2 var(--serif); margin-top: 2px; }
+  .st-sub { color: var(--muted); font-size: 14px; margin-top: 4px; }
+
+/* Today is the one dark block on the page: the same violet as the sidebar,
+   so the eye lands on it first. */
+.card.st-today { display: flex; align-items: center; gap: 24px; padding: 22px 24px;
+            background: var(--side); border-color: transparent; color: #fff; }
+  .st-today .st-kicker, .st-today .st-sub { color: var(--side-ink); }
+  .st-today-main { flex: 1 1 auto; min-width: 0; }
+  .st-go { margin-top: 14px; }
+  .st-streak { flex: none; text-align: center; padding: 10px 20px;
+               border-left: 1px solid color-mix(in srgb, var(--side-ink) 30%, transparent); }
+  .st-streak-n { font: 600 44px/1 var(--serif); color: var(--marker); }
+  .st-streak-l { color: var(--side-ink); font-size: 13px; margin-top: 4px; }
+  .st-streak-none .st-streak-n { color: var(--side-muted); }
+
+/* The activity calendar */
+.st-activity { display: grid; grid-template-columns: max-content minmax(0, 1fr);
+               gap: 12px 32px; align-items: start; margin-top: 6px; }
+  .st-cal { display: flex; gap: 6px; }
+  .st-rows { display: grid; grid-template-rows: repeat(7, 16px); gap: 4px;
+             color: var(--muted); font-size: 10.5px; line-height: 16px; }
+  .st-days { display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, 16px);
+             grid-auto-columns: 16px; gap: 4px; }
+  .st-day { display: inline-block; width: 16px; height: 16px; border-radius: 4px;
+            background: var(--line); }
+  .st-pad { visibility: hidden; }
+  .st-l1 { background: color-mix(in srgb, var(--accent) 30%, var(--panel)); }
+  .st-l2 { background: color-mix(in srgb, var(--accent) 55%, var(--panel)); }
+  .st-l3 { background: color-mix(in srgb, var(--accent) 80%, var(--panel)); }
+  .st-l4 { background: var(--accent); }
+  .st-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 20px; }
+  .st-fact b, .st-item b { display: block; font: 600 26px/1.1 var(--serif);
+                           font-variant-numeric: lining-nums; }
+  .st-fact span, .st-item span { color: var(--muted); font-size: 13px; }
+  .st-scale { grid-column: 1; display: flex; align-items: center; gap: 4px; }
+  .st-scale .st-day { width: 11px; height: 11px; border-radius: 3px; }
+
+/* The vocabulary: one meter, then the counts that matter */
+.st-pct { color: var(--muted); font-weight: 400; }
+.st-meter { height: 10px; border-radius: 5px; background: var(--accent-soft);
+            margin: 12px 0 18px; overflow: hidden; }
+  .st-meter span { display: block; height: 100%; border-radius: 5px; background: var(--ok); }
+.st-items { display: grid; gap: 16px 20px; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }
+  .st-item em { display: block; font-style: normal; color: var(--accent); font-size: 12px;
+                margin-top: 2px; }
+
+.st-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+  .st-pair > .card { margin: 0; }
   .st-split { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content;
-              gap: 6px 10px; align-items: center; }
+              gap: 9px 12px; align-items: center; }
   .st-split-l { font-size: 13.5px; }
-  .st-split-bar { background: var(--line); border-radius: 5px; height: 10px; }
+  .st-split-bar { background: var(--accent-soft); border-radius: 5px; height: 8px; }
   .st-split-bar span { display: block; height: 100%; border-radius: 5px;
                        background: var(--accent); min-width: 3px; }
-  .st-split-n { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .st-split-n { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums;
+                text-align: right; }
+
+/* This device is a check, not a statistic: folded until it is wanted */
+.st-device summary { display: flex; align-items: baseline; gap: 10px; cursor: pointer;
+                     list-style: none; }
+  .st-device summary::-webkit-details-marker { display: none; }
+  .st-device summary::after { content: '▾'; margin-left: auto; color: var(--muted); }
+  .st-device[open] summary::after { content: '▴'; }
+  .st-device summary .sec { margin: 0; font: 600 17px/1.3 var(--serif); }
+  .st-device[open] .diag { margin-top: 12px; }
+
+@media (max-width: 720px) {
+  .st-today { flex-direction: column; align-items: stretch; gap: 14px; padding: 18px; }
+  .st-streak { border-left: 0; border-top: 1px solid color-mix(in srgb, var(--side-ink) 30%, transparent);
+               display: flex; align-items: baseline; gap: 10px; padding: 12px 0 0; text-align: left; }
+  .st-streak-n { font-size: 32px; }
+  .st-activity { grid-template-columns: minmax(0, 1fr); }
+  .st-big { font-size: 22px; }
+}
   #stats .diag { display: block; }
 
   .diag-row { display: flex; justify-content: space-between; align-items: center;
@@ -403,7 +457,7 @@
   .btn.link:hover { background: none; text-decoration: underline; }
   .btn.danger:hover:not(:disabled) { border-color: var(--bad); color: var(--bad); background: transparent; }
   .btn.sm { padding: 5px 11px; font-size: 13.5px; }
-  input[type=text], textarea, select {
+  input[type=text], input[type=search], textarea, select {
     font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line);
     border-radius: var(--r); padding: 9px 12px; width: 100%; transition: border-color .12s, box-shadow .12s; }
   textarea { resize: vertical; min-height: 100px; }
@@ -491,6 +545,16 @@
   .fam.flat { cursor: default; }
   .fam.flat:hover { background: var(--panel); border-color: var(--line); }
   .fam .pos { font-size: 11.5px; }
+  /* Word family and synonyms: plain words; one with a card of its own is a link */
+  .rel-list { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 4px; }
+  .rel { display: inline-flex; align-items: baseline; gap: 5px; padding: 2px 0;
+         border: 0; background: none; color: var(--ink); font: inherit; }
+  .rel-term { font: 500 16px/1.4 var(--serif); }
+  .rel .pos { font-size: 11.5px; }
+  .rel-link { cursor: pointer; color: var(--accent); }
+  .rel-link .rel-term { color: var(--accent); text-decoration: underline;
+                        text-decoration-color: var(--accent-line); text-underline-offset: 3px; }
+  .rel-link:hover .rel-term { text-decoration-color: var(--accent); }
   .fam .go { color: var(--ink); font-weight: 700; }
   .label { display: block; font-size: 13px; color: var(--muted); font-weight: 500; margin-bottom: 6px; }
 

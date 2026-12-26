@@ -251,9 +251,9 @@ def build_lesson(text: str = "", files: list[dict] | None = None, max_items: int
     parts.append({"text": request})
 
     schema = lesson_schema()
-    lesson = generate_json(TUTOR_PROMPT, parts, schema)
+    lesson = generate_json(TUTOR_PROMPT, parts, schema, long=True)
     if not _has_content(lesson):
-        lesson = generate_json(TUTOR_PROMPT, parts, schema)  # one retry
+        lesson = generate_json(TUTOR_PROMPT, parts, schema, long=True)  # one retry
     if not _has_content(lesson):
         raise LlmError("The model did not return a lesson. Please try again.")
     return _clean(lesson)

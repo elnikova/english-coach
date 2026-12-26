@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#2a1b54">
-<link rel="manifest" href="/manifest.json">
+<link rel="manifest" href="manifest.json">
 <title>English Coach</title>
-<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="app.css">
 <script>
   /* Before the first paint, so the dark theme does not flash white. */
   try {
@@ -21,14 +21,14 @@
   <button data-view="upload">Upload</button>
   <button data-view="materials">Materials <span class="badge" id="n-materials" hidden></span></button>
   <button data-view="words">Vocabulary <span class="badge" id="n-words" hidden></span></button>
+  <button data-view="verbs">Irregulars</button>
   <button data-view="review">Review <span class="badge" id="n-due" hidden></span></button>
   <button data-view="warmup">Warm-up <span class="badge" id="n-warmup" hidden></span></button>
   <button data-view="quiz">Quiz</button>
-  <button data-view="verbs">Irregulars</button>
   <button data-view="book">Exercises</button>
-  <button data-view="stats">Stats</button>
   <button data-view="chat">Coach</button>
   <button data-view="assistant">Assistant</button>
+  <button data-view="stats">Progress</button>
   <div class="foot">
     <span class="foot-text">Everything is stored locally in the data folder</span>
   </div>
@@ -230,34 +230,21 @@
 
   <!-- Irregular verbs -->
   <section class="view" id="book">
-    <div class="row no-print" style="justify-content:space-between;margin-bottom:14px;gap:10px">
-      <div class="row" style="gap:8px">
-        <button class="btn sm" id="bk-back" type="button" hidden>&larr; All units</button>
-        <span class="muted small" id="bk-where" role="status" aria-live="polite"></span>
-      </div>
-      <div class="row" style="gap:8px">
-        <span class="muted small" id="bk-progress" role="status" aria-live="polite"></span>
-        <button class="btn sm" id="bk-reset" type="button" hidden>Start over</button>
-      </div>
+    <div class="row no-print bk-top" hidden>
+      <button class="btn sm" id="bk-back" type="button">&larr; All exercises</button>
+      <span class="muted small" id="bk-progress" role="status" aria-live="polite"></span>
+      <button class="btn sm" id="bk-next" type="button">Next sheet</button>
     </div>
-    <div class="seg" id="bk-drills" role="group" aria-label="Exercise" hidden></div>
     <div id="bk-list"></div>
     <div class="error" id="bk-error" hidden></div>
   </section>
 
   <section class="view" id="verbs">
-    <div class="row no-print" style="justify-content:space-between;margin-bottom:14px;gap:10px">
-      <div class="row" style="gap:8px">
-        <input id="iv-search" type="search" class="grow" placeholder="Find a verb"
-               aria-label="Find a verb" autocomplete="off">
-        <button class="btn sm" id="iv-mine" type="button" aria-pressed="false">In my vocabulary</button>
-      </div>
-      <div class="row" style="gap:8px">
-        <span class="muted small" id="iv-progress" role="status" aria-live="polite"></span>
-        <button class="btn sm" id="iv-practise" type="button" aria-pressed="false">Hide the forms</button>
-      </div>
+    <div class="row no-print iv-tools">
+      <input id="iv-search" type="search" placeholder="Find a verb"
+             aria-label="Find a verb" autocomplete="off">
+      <select id="iv-groups" aria-label="Pattern"></select>
     </div>
-    <div class="seg" id="iv-groups" role="group" aria-label="Pattern"></div>
     <div id="iv-list"></div>
     <div class="error" id="iv-error" hidden></div>
   </section>
@@ -307,6 +294,6 @@
   </div>
 </main>
 
-<script src="/app.js" defer></script>
+<script src="app.js" defer></script>
 </body>
 </html>

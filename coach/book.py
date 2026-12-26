@@ -4,7 +4,9 @@ The book groups its 600 words into 30 units of 20. Each unit's words are listed
 here; everything shown to the learner — the clue, the sentence, the answer — is
 read from her own cards, so an edited card changes the exercise with it.
 
-Two drills per unit, both answered by typing:
+The units are kept only to name an answer and to say where an exercise
+comes from; she practises one kind of exercise at a time, across the whole
+book, a sheet of twenty at a go. Two kinds are built from her cards:
 
   gap   the word is cut out of the sentence the book gives for it, and the
         unit's words are offered as a word bank, the way the book does it.
@@ -13,6 +15,7 @@ Two drills per unit, both answered by typing:
 """
 
 import json
+import random
 import re
 
 from coach import book_data, db, irregular
@@ -101,13 +104,6 @@ GENERATED = ("gap", "clue")        # built from the cards every time they are as
 STORED = ("choose", "pick2", "puzzle")   # the book's own, which no card can produce
 
 
-def _answers(number: int) -> dict:
-    """What she has already answered in this unit, by item id."""
-    return {row["item"]: {"typed": row["typed"], "state": row["state"], "at": row["at"]}
-            for row in db.query(
-                "SELECT item, typed, state, at FROM book_answers WHERE unit = ?", (number,))}
-
-
 def _key(unit: int, kind: str, position: int) -> str:
     """An exercise's name for an answer. Built from where it sits in the book,
     not from a row number, so correcting the data file keeps the answers."""
@@ -142,118 +138,98 @@ def seed() -> int:
     return len(rows)
 
 
-def _stored(number: int) -> dict:
-    """The book's own exercises, as they were read off the page."""
-    out = {kind: [] for kind in STORED}
-    for row in db.query(
-            "SELECT id, kind, position, prompt, options, answer FROM book_exercises "
-            "WHERE unit = ? ORDER BY kind, position", (number,)):
-        if row["kind"] not in out:
-            continue
-        answer = row["answer"]
-        out[row["kind"]].append({
-            "id": _key(number, row["kind"], row["position"]), "position": row["position"],
-            "prompt": row["prompt"], "options": json.loads(row["options"] or "[]"),
-            "answer": json.loads(answer) if row["kind"] == "pick2" else answer})
-    return out
+def _answers() -> dict:
+    """Everything she has answered, by item id."""
+    return {row["item"]: {"typed": row["typed"], "state": row["state"], "at": row["at"]}
+            for row in db.query("SELECT item, typed, state, at FROM book_answers")}
 
 
-def unit(number: int) -> dict:
-    """One unit: every drill, with the answers she has already given."""
-    terms = BY_UNIT.get(number)
-    if not terms:
-        raise KeyError(number)
+def _generated(kind: str) -> list[dict]:
+    """The drills built from her cards, for every book word that has one. A
+    word with no sentence to cut it from, or no definition, is skipped."""
     cards = _cards()
-    bank = sorted((t for t in terms if t in cards), key=str.lower)
-    gaps, clues, without = [], [], []
-    for term in terms:
+    items = []
+    for term, number in TERMS.items():
         card = cards.get(term)
         if card is None:
-            without.append(term)
             continue
-        examples = json.loads(card["examples"] or "[]")
-        example = next((e for e in examples if e.get("en")), None)
-        gap = _blank(example["en"], term) if example else None
-        if gap:
-            gaps.append({"id": f"g{card['id']}", "word_id": card["id"], "answer": term,
-                         "prompt": gap, "uk": card["translation"],
-                         "sentence_uk": example.get("uk", "")})
-        if card["definition"]:
-            clues.append({"id": f"c{card['id']}", "word_id": card["id"], "answer": term,
-                          "prompt": _mask(card["definition"], term),
-                          "pos": card["part_of_speech"],
-                          "uk": card["translation"]})
-    drills = {"gap": gaps, "clue": clues, **_stored(number)}
-    done = _answers(number)
-    for items in drills.values():
-        for item in items:
-            item["given"] = done.get(item["id"])
-    return {"unit": number, "bank": bank, "missing": without,
-            "progress": progress(number, drills), **drills}
-
-
-def progress(number: int, drills: dict | None = None) -> dict:
-    """How far each drill of the unit has got. Counted from the answers
-    themselves, so it is the same number wherever it is shown."""
-    if drills is None:
-        drills = {"gap": [], "clue": [], **_stored(number)}
-        cards = _cards()
-        terms = BY_UNIT.get(number, [])
-        for term in terms:
-            card = cards.get(term)
-            if not card:
-                continue
+        if kind == "gap":
             examples = json.loads(card["examples"] or "[]")
-            sentence = next((e["en"] for e in examples if e.get("en")), "")
-            if sentence and _blank(sentence, term):
-                drills["gap"].append({"id": f"g{card['id']}"})
-            if card["definition"]:
-                drills["clue"].append({"id": f"c{card['id']}"})
-        done = _answers(number)
-        for items in drills.values():
-            for item in items:
-                item["given"] = done.get(item["id"])
-    out = {}
-    for kind, items in drills.items():
-        answered = [i for i in items if i.get("given")]
-        out[kind] = {"total": len(items), "answered": len(answered),
-                     "right": sum(1 for i in answered if i["given"]["state"] == "right"),
-                     "shown": sum(1 for i in answered if i["given"]["state"] == "shown")}
+            example = next((e for e in examples if e.get("en")), None)
+            gap = _blank(example["en"], term) if example else None
+            if gap:
+                items.append({"id": f"g{card['id']}", "unit": number, "word_id": card["id"],
+                              "answer": term, "prompt": gap, "uk": card["translation"],
+                              "sentence_uk": example.get("uk", "")})
+        elif card["definition"]:
+            items.append({"id": f"c{card['id']}", "unit": number, "word_id": card["id"],
+                          "answer": term, "prompt": _mask(card["definition"], term),
+                          "pos": card["part_of_speech"], "uk": card["translation"]})
+    return items
+
+
+def _stored(kind: str) -> list[dict]:
+    """The book's own exercises of one kind, as they were read off the page."""
+    return [{"id": _key(row["unit"], kind, row["position"]), "unit": row["unit"],
+             "prompt": row["prompt"], "options": json.loads(row["options"] or "[]"),
+             "answer": json.loads(row["answer"]) if kind == "pick2" else row["answer"]}
+            for row in db.query(
+                "SELECT unit, position, prompt, options, answer FROM book_exercises "
+                "WHERE kind = ? ORDER BY unit, position", (kind,))]
+
+
+def _all(kind: str) -> list[dict]:
+    items = _generated(kind) if kind in GENERATED else _stored(kind)
+    done = _answers()
+    for item in items:
+        item["given"] = done.get(item["id"])
+    return items
+
+
+def _tally(items: list[dict]) -> dict:
+    answered = [i for i in items if i["given"]]
+    return {"total": len(items), "answered": len(answered),
+            "right": sum(1 for i in answered if i["given"]["state"] == "right")}
+
+
+def overview() -> dict:
+    """Each kind of exercise, with how far she has got through all of it."""
+    return {"kinds": {kind: _tally(_all(kind)) for kind in KINDS},
+            "words": len(TERMS), "have": len(_cards())}
+
+
+SHEET = 20
+
+
+def sheet(kind: str, size: int = SHEET) -> dict:
+    """A sheet of one kind of exercise, drawn from the whole book.
+
+    What she has never seen comes first, in a random order; then what she got
+    wrong or looked up, the longest ago first; what she already got right only
+    comes back once everything else has been done. Every item on the sheet
+    starts blank: the earlier answer only decides when it comes back."""
+    if kind not in KINDS:
+        raise ValueError(kind)
+    items = _all(kind)
+    fresh = [i for i in items if not i["given"]]
+    random.shuffle(fresh)
+    missed = sorted((i for i in items if i["given"] and i["given"]["state"] != "right"),
+                    key=lambda i: i["given"]["at"])
+    known = sorted((i for i in items if i["given"] and i["given"]["state"] == "right"),
+                   key=lambda i: i["given"]["at"])
+    chosen = (fresh + missed + known)[:size]
+    progress = _tally(items)
+    for item in chosen:
+        item["given"] = None
+    out = {"kind": kind, "items": chosen, "progress": progress}
+    if kind == "gap":
+        out["bank"] = sorted({i["answer"] for i in chosen}, key=str.lower)
     return out
 
 
-def listing() -> dict:
-    """All 30 units, with how much of each is known and how far it is answered."""
-    cards = _cards()
-    counts = {}
-    for row in db.query(
-            "SELECT unit, kind, COUNT(*) n, SUM(state = 'right') correct "
-            "FROM book_answers GROUP BY unit, kind"):
-        counts[(row["unit"], row["kind"])] = (row["n"], row["correct"] or 0)
-    sizes = {}
-    for row in db.query(
-            "SELECT unit, kind, COUNT(*) n FROM book_exercises GROUP BY unit, kind"):
-        sizes[(row["unit"], row["kind"])] = row["n"]
-    units = []
-    for number, terms in UNITS:
-        have = [t for t in terms if t in cards]
-        learned = sum(1 for t in have if cards[t]["learned"])
-        drills = {}
-        for kind in KINDS:
-            total = (len(have) if kind in GENERATED else sizes.get((number, kind), 0))
-            if not total:
-                continue
-            answered, right = counts.get((number, kind), (0, 0))
-            drills[kind] = {"total": total, "answered": answered, "right": right}
-        units.append({"unit": number, "words": len(terms), "have": len(have),
-                      "learned": learned, "drills": drills})
-    return {"units": units, "words": len(TERMS), "have": len(cards),
-            "exercises": sum(sizes.values())}
-
-
-def save_answer(number: int, kind: str, item: str, typed: str, state: str) -> dict:
-    """Keep one answer. Answering again replaces it, so a second run through
-    the drill is a fresh result rather than a second row."""
+def save_answer(number: int, kind: str, item: str, typed: str, state: str) -> None:
+    """Keep one answer. Answering again replaces it, so a second time through
+    is a fresh result rather than a second row."""
     if number not in BY_UNIT:
         raise KeyError(number)
     if kind not in KINDS or state not in ("right", "wrong", "shown"):
@@ -264,14 +240,3 @@ def save_answer(number: int, kind: str, item: str, typed: str, state: str) -> di
         "ON CONFLICT (item) DO UPDATE SET typed = excluded.typed, "
         "  state = excluded.state, at = excluded.at",
         (item[:40], number, kind, typed[:400], state))
-    return progress(number)
-
-
-def clear(number: int, kind: str) -> dict:
-    """Wipe one drill of one unit, to go through it again from nothing."""
-    if number not in BY_UNIT:
-        raise KeyError(number)
-    if kind not in KINDS:
-        raise ValueError(kind)
-    db.execute("DELETE FROM book_answers WHERE unit = ? AND kind = ?", (number, kind))
-    return progress(number)

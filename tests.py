@@ -488,6 +488,7 @@ def test_api():
     os.environ["COACH_OPEN"] = "0"
     from http.server import ThreadingHTTPServer
     import web
+    from coach import book
 
     web.db = db
     server = ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)
@@ -593,6 +594,38 @@ def test_api():
     check("a made-up key gives 410", status == 410, str(status))
     db.delete_word(temp_id)
 
+    # Synonyms and the word family stay words: no card is made from them
+    original = web.build_card
+    web.build_card = lambda term, hint="": card(term, translation_uk="тест",
+        synonyms=[{"term": "quickfixsyn", "part_of_speech": "noun", "translation_uk": "латка"}],
+        family=[{"term": "quickfixing", "part_of_speech": "verb", "translation_uk": "латати"}])
+    try:
+        body, status = post("/api/words", {"term": "quickfixword"})
+        check("a new card is made", status == 200 and not body.get("existed"), f"{status} {body}")
+        check("its synonyms and word family are not made into cards",
+              not db.find_word("quickfixsyn") and not db.find_word("quickfixing"))
+        check("they are kept on the card as words",
+              [s["term"] for s in db.find_word("quickfixword") and
+               db.get_word(db.find_word("quickfixword")["id"])["synonyms"]] == ["quickfixsyn"])
+    finally:
+        web.build_card = original
+        for term in ("quickfixword", "quickfixsyn", "quickfixing"):
+            if row := db.find_word(term):
+                db.delete_word(row["id"])
+
+    def no_model(term, hint=""):
+        raise web.LlmError("Free request limit reached. Wait a minute and try again.")
+    original = web.build_card
+    web.build_card = no_model
+    try:
+        body, status = post("/api/words", {"term": "nomodelword"})
+        check("a model error reaches the page in plain words",
+              "limit" in body.get("error", ""), f"{status} {body}")
+        # 503 is what the page takes for "the app is offline"
+        check("and as 502, not as the app being offline", status == 502, str(status))
+    finally:
+        web.build_card = original
+
     _, status = post("/api/nonexistent", {})
     check("an unknown path gives 404", status == 404, str(status))
 
@@ -605,10 +638,17 @@ def test_api():
     except urllib.error.HTTPError as error:
         check("a font that is not there gives 404", error.code == 404, str(error.code))
 
-    # A two-digit unit used to open the unit of its first digit: 12 -> 1
-    for number in (1, 12, 30):
-        body, _ = get(f"/api/book?unit={number}")
-        check(f"unit {number} opens unit {number}", body.get("unit") == number, str(body.get("unit")))
+    # The exercises page asks for a kind, not a unit
+    body, _ = get("/api/book")
+    check("the first screen lists every kind of exercise",
+          set(body.get("kinds", {})) == set(book.KINDS), str(body.get("kinds")))
+    body, _ = get("/api/book?kind=choose")
+    check("a kind opens a sheet of that kind", body.get("kind") == "choose", str(body)[:80])
+    try:
+        get("/api/book?kind=crossword")
+        check("an unknown kind is refused", False, "it was served")
+    except urllib.error.HTTPError as error:
+        check("an unknown kind is refused", error.code == 400, str(error.code))
 
     # A body that is valid JSON but not an object is refused, not a 500
     for payload in ([], "text", 5):
@@ -756,39 +796,47 @@ def test_book_exercises():
         book.UNITS[0] = (1, ["appletree"])
         book.BY_UNIT[1] = ["appletree"]
         book.TERMS["appletree"] = 1
-        db.execute("DELETE FROM book_answers WHERE unit = 1")
-        unit = book.unit(1)
-        check("the unit offers its words as a bank", unit["bank"] == ["appletree"])
+        db.execute("DELETE FROM book_answers")
+        mine = lambda sheet: [i for i in sheet["items"] if i["answer"] == "appletree"]
+        gap = book.sheet("gap", size=1000)
+        item = mine(gap)[0] if mine(gap) else {}
         check("the gap comes from the card's own sentence",
-              unit["gap"][0]["prompt"] == "The ____ is tall.", str(unit["gap"]))
-        check("the clue comes from the card's own definition",
-              unit["clue"][0]["prompt"] == "An ____ grows apples.", str(unit["clue"]))
+              item.get("prompt") == "The ____ is tall.", str(item))
         check("the sentence's translation travels with the gap",
-              unit["gap"][0]["sentence_uk"] == "Яблуня висока.")
-        check("nothing is answered yet", unit["gap"][0]["given"] is None)
+              item.get("sentence_uk") == "Яблуня висока.")
+        check("an item knows its unit, to keep the answer under", item.get("unit") == 1)
+        check("the sheet offers its own words as a bank", "appletree" in gap["bank"])
+        clue = mine(book.sheet("clue", size=1000))
+        check("the clue comes from the card's own definition",
+              clue and clue[0]["prompt"] == "An ____ grows apples.", str(clue))
+        check("a sheet is twenty at most", len(book.sheet("choose")["items"]) == 20)
+        check("a pick-two sheet carries its options",
+              all(len(i["options"]) >= 3 for i in book.sheet("pick2")["items"]))
 
-        item = unit["gap"][0]["id"]
-        book.save_answer(1, "gap", item, "appletree", "right")
-        again = book.unit(1)
-        check("the answer is still there on the next visit",
-              again["gap"][0]["given"]["state"] == "right", str(again["gap"][0]["given"]))
-        check("what was typed is kept too",
-              again["gap"][0]["given"]["typed"] == "appletree")
-        check("the tally counts it",
-              again["progress"]["gap"] == {"total": 1, "answered": 1, "right": 1, "shown": 0},
-              str(again["progress"]["gap"]))
-        book.save_answer(1, "gap", item, "appletre", "wrong")
+        book.save_answer(1, "gap", item["id"], "appletree", "right")
+        tally = book.overview()["kinds"]["gap"]
+        check("the first screen counts the answer",
+              tally["answered"] == 1 and tally["right"] == 1, str(tally))
+        book.save_answer(1, "gap", item["id"], "appletre", "wrong")
+        tally = book.overview()["kinds"]["gap"]
         check("answering again replaces the answer, it does not add one",
-              book.progress(1)["gap"] == {"total": 1, "answered": 1, "right": 0, "shown": 0},
-              str(book.progress(1)["gap"]))
+              tally["answered"] == 1 and tally["right"] == 0, str(tally))
         check("one row a drill item", db.query(
-            "SELECT COUNT(*) n FROM book_answers WHERE item = ?", (item,))[0]["n"] == 1)
-        book.clear(1, "gap")
-        check("Start over empties that drill", book.progress(1)["gap"]["answered"] == 0)
+            "SELECT COUNT(*) n FROM book_answers WHERE item = ?", (item["id"],))[0]["n"] == 1)
 
-        listing = book.listing()
-        check("the listing counts the stored exercises too",
-              listing["exercises"] == sum(kinds.values()), str(listing["exercises"]))
+        # what has not been seen comes first, then what was missed, then what was right
+        stored = book.sheet("puzzle", size=1000)["items"]
+        first, second = stored[0], stored[1]
+        db.execute("DELETE FROM book_answers")
+        book.save_answer(first["unit"], "puzzle", first["id"], "x", "right")
+        book.save_answer(second["unit"], "puzzle", second["id"], "x", "wrong")
+        order = [i["id"] for i in book.sheet("puzzle", size=1000)["items"]]
+        check("a missed one comes after the ones never seen",
+              order.index(second["id"]) == len(order) - 2, str(order[-3:]))
+        check("one got right comes last", order[-1] == first["id"])
+        check("a sheet starts blank even for one answered before",
+              all(i["given"] is None for i in book.sheet("puzzle", size=1000)["items"]))
+
         failed = False
         try:
             book.save_answer(1, "crossword", "x1", "", "right")
@@ -803,7 +851,7 @@ def test_book_exercises():
         check("an unknown verdict is refused", failed)
         failed = False
         try:
-            book.unit(99)
+            book.save_answer(99, "gap", "x1", "", "right")
         except KeyError:
             failed = True
         check("an unknown unit is refused", failed)
@@ -811,7 +859,7 @@ def test_book_exercises():
         book.UNITS[0] = saved
         book.BY_UNIT[1] = saved[1]
         book.TERMS.pop("appletree", None)
-        db.execute("DELETE FROM book_answers WHERE unit = 1")
+        db.execute("DELETE FROM book_answers")
         row = db.find_word("appletree")
         if row:
             db.delete_word(row["id"])
@@ -867,6 +915,7 @@ def test_book_translations():
 def test_statistics_page():
     print("\nStatistics")
     import web
+    from coach import book
     answer = web.progress()
     check("eight weeks of days, oldest first", len(answer["days"]) == 56
           and answer["days"][0]["day"] < answer["days"][-1]["day"])
@@ -889,6 +938,7 @@ def test_auth():
     os.environ["COACH_TOKEN"] = "secret-pass"
     os.environ["COACH_OPEN"] = "0"
     import web
+    from coach import book
     web = importlib.reload(web)
     web.db = db
     server = ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)
@@ -1244,6 +1294,7 @@ def test_offline_deck():
     check("and the text is still carried", "alert(1)" in nasty)
 
     import web
+    from coach import book
     check("an empty vocabulary still makes a page", b"<html" in deck.render([]))
 
 
@@ -1328,9 +1379,41 @@ def test_filler():
         check("the stopped run does not carry on beside the new one",
               len(callers) >= 2 and callers.count(callers[0]) == 1, str(callers))
         check("and the new run finishes", job3.running is False, str(job3.state()))
+
+        # The daily limit, said in the words _gemini_generate uses when every
+        # model is out of requests. Those words name neither "limit" nor
+        # "quota": the filler must know it by its type and stop for the day,
+        # not take it for one bad card and go on through all of them.
+        from coach.llm import GIVE_UP, QuotaError
+        for n in range(6):
+            db.add_word(card(f"stub quota {n}", translation_uk="x", examples=[]))
+        asked = []
+
+        def spent(term, hint=""):
+            asked.append(term)
+            raise QuotaError(GIVE_UP["spent"])
+
+        real_wait = module.QUOTA_WAIT
+        module.build_card, module.PAUSE, module.QUOTA_WAIT = spent, 0.01, 0.01
+        try:
+            job4 = module.Filler()
+            job4.start()
+            for _ in range(100):
+                if not job4.running:
+                    break
+                time.sleep(0.1)
+        finally:
+            module.QUOTA_WAIT = real_wait
+        state = job4.state()
+        check("a used-up limit stops the filler", job4.running is False, str(state))
+        check("and says it is the daily limit", "daily limit" in state["message"], state["message"])
+        check("no card is marked as one it could not build", job4.failed == 0, str(state))
+        check("it does not go on through every card",
+              len(asked) == module.QUOTA_GIVE_UP, str(asked))
     finally:
         module.build_card, module.PAUSE = real_card, real_pause
-        for term in ("stub one", "stub two", "impossible", "stub three", "stub four", "stub five"):
+        for term in ("stub one", "stub two", "impossible", "stub three", "stub four", "stub five",
+                     *(f"stub quota {n}" for n in range(6))):
             if found := db.find_word(term):
                 db.delete_word(found["id"])
 
@@ -1348,6 +1431,7 @@ def test_one_list_of_levels():
     word_id = db.add_word(card("notwithstanding", translation_uk="попри"))
     check("the assistant can set C2", by_name["set_level"]("notwithstanding", "C2")["ok"])
     import web
+    from coach import book
     check("and the app accepts the same level afterwards",
           web.word_update(word_id, {"level": "C2"})["word"]["level"] == "C2")
     check("a level nobody uses is still refused",
@@ -1375,6 +1459,169 @@ def test_one_list_of_levels():
     check("and the person is told where to look", "terminal" in message.lower(), message)
     check("a known error still speaks plainly",
           "limit" in llm._friendly(RuntimeError("429 RESOURCE_EXHAUSTED")).lower())
+    check("a used-up limit becomes a QuotaError",
+          isinstance(llm._wrap(RuntimeError("429 RESOURCE_EXHAUSTED")), llm.QuotaError))
+    check("any other error does not",
+          not isinstance(llm._wrap(RuntimeError("503 UNAVAILABLE")), llm.QuotaError))
+
+    # A request the service accepts but never answers must not hang the card:
+    # it times out, and the next model is asked at once, without the busy pauses
+    asked = []
+
+    class Model:
+        def __init__(self, name):
+            self.name, self.supported_actions = name, ["generateContent"]
+
+    class Models:
+        def generate_content(self, model, contents, config):
+            asked.append(model)
+            if model == "gemini-2.5-flash":
+                raise RuntimeError("The read operation timed out")
+            return "answer"
+
+        def list(self):
+            return [Model("gemini-2.5-flash"), Model("gemini-2.0-flash")]
+
+    class Client:
+        models = Models()
+
+    saved = (llm._gemini_client, llm.model_name, llm.time.sleep, dict(llm._resolved))
+    slept = []
+    llm._gemini_client, llm.model_name = (lambda: Client()), (lambda: "gemini-2.5-flash")
+    llm.time.sleep = slept.append
+    try:
+        answer = llm._gemini_generate("hi", None)
+        check("a timed-out request moves on to another model",
+              answer == "answer" and asked == ["gemini-2.5-flash", "gemini-2.0-flash"], str(asked))
+        check("without waiting first", slept == [], str(slept))
+    finally:
+        llm._gemini_client, llm.model_name, llm.time.sleep = saved[:3]
+        llm._resolved.clear(); llm._resolved.update(saved[3])
+    # A model out of its free requests hands over to one that still has some
+    asked.clear()
+    def out_of_requests(self, model, contents, config):
+        asked.append(model)
+        if model == "gemini-2.5-flash":
+            raise RuntimeError("429 RESOURCE_EXHAUSTED quota")
+        return "answer"
+    Models.generate_content = out_of_requests
+    llm._gemini_client, llm.model_name = (lambda: Client()), (lambda: "gemini-2.5-flash")
+    try:
+        answer = llm._gemini_generate("hi", None)
+        check("a model out of free requests hands over to another",
+              answer == "answer" and asked == ["gemini-2.5-flash", "gemini-2.0-flash"], str(asked))
+    finally:
+        llm._gemini_client, llm.model_name = saved[:2]
+        llm._resolved.clear(); llm._resolved.update(saved[3])
+    # When no model can answer, the message says why, not "model not available"
+    def nobody(self, model, contents, config):
+        raise RuntimeError("429 RESOURCE_EXHAUSTED quota" if model == "gemini-2.5-flash"
+                           else "404 NOT_FOUND")
+    Models.generate_content = nobody
+    llm._gemini_client, llm.model_name = (lambda: Client()), (lambda: "gemini-2.5-flash")
+    try:
+        llm._gemini_generate("hi", None)
+        check("with every model refusing, the request fails", False, "it answered")
+    except llm.LlmError as error:
+        check("and the message names the real reason", "out of free requests" in str(error), str(error))
+        check("and it is a QuotaError, so the filler stops", isinstance(error, llm.QuotaError),
+              type(error).__name__)
+    finally:
+        llm._gemini_client, llm.model_name = saved[:2]
+        llm._resolved.clear(); llm._resolved.update(saved[3])
+    message = llm._friendly(RuntimeError("The read operation timed out"))
+    check("a timeout is called a timeout, not a lost connection",
+          "did not answer" in message and "internet" not in message, message)
+    # The limits come from .env, so what is checked is how they are read,
+    # not the values on this machine
+    import os
+    saved_env = {n: os.environ.get(n) for n in ("COACH_TIMEOUT", "COACH_LESSON_TIMEOUT")}
+    try:
+        for n in saved_env:
+            os.environ.pop(n, None)
+        check("with nothing in .env a request waits a minute", llm._seconds("COACH_TIMEOUT", 60) == 60)
+        check("and a lesson five", llm._seconds("COACH_LESSON_TIMEOUT", 300) == 300)
+        os.environ["COACH_TIMEOUT"] = "45"
+        check("a number in .env is used", llm._seconds("COACH_TIMEOUT", 60) == 45)
+        os.environ["COACH_TIMEOUT"] = "3"
+        check("too small a limit is raised to ten seconds", llm._seconds("COACH_TIMEOUT", 60) == 10)
+        os.environ["COACH_TIMEOUT"] = "sixty"
+        check("a mistyped time limit falls back to the default",
+              llm._seconds("COACH_TIMEOUT", 60) == 60)
+    finally:
+        for n, v in saved_env.items():
+            if v is None:
+                os.environ.pop(n, None)
+            else:
+                os.environ[n] = v
+
+    # A lesson is sent with its own, longer limit; a card with the usual one
+    sent = []
+
+    class JsonModels:
+        def generate_content(self, model, contents, config):
+            sent.append(config.http_options.timeout)
+            class Reply:
+                text = '{"ok": true}'
+            return Reply()
+
+    class JsonClient:
+        models = JsonModels()
+
+    saved = (llm._gemini_client, llm.model_name, llm.provider)
+    llm._gemini_client, llm.model_name, llm.provider = (
+        (lambda: JsonClient()), (lambda: "gemini-2.5-flash"), (lambda: "gemini"))
+    try:
+        llm.generate_json("s", [{"text": "x"}], {"type": "object"}, long=True)
+        llm.generate_json("s", [{"text": "x"}], {"type": "object"}, max_tokens=3000)
+        check("a lesson request carries the lesson time limit",
+              sent == [llm.LESSON_TIMEOUT * 1000, llm.TIMEOUT * 1000], str(sent))
+    finally:
+        llm._gemini_client, llm.model_name, llm.provider = saved
+
+    # A long request that timed out is not sent again to another model,
+    # and a request goes through at most MAX_MODELS models, listing them once
+    class Many:
+        def __init__(self, fail):
+            self.fail, self.asked, self.listed = fail, [], 0
+
+        def generate_content(self, model, contents, config):
+            self.asked.append(model)
+            raise RuntimeError(self.fail)
+
+        def list(self):
+            self.listed += 1
+            return [Model(f"gemini-2.{n}-flash") for n in range(9, 0, -1)]
+
+    saved = (llm._gemini_client, llm.model_name, dict(llm._resolved), llm.TIMEOUT)
+    # Equal limits in .env must not make a lesson look like a short request
+    llm.TIMEOUT = llm.LESSON_TIMEOUT
+    try:
+        many = Many("The read operation timed out")
+        llm._gemini_client = lambda: type("C", (), {"models": many})()
+        llm.model_name = lambda: "gemini-2.9-flash"
+        try:
+            llm._gemini_generate("hi", None, long=True)
+            check("a timed-out lesson fails", False, "it answered")
+        except llm.LlmError as error:
+            check("a timed-out lesson is not sent to another model, even with equal limits",
+                  many.asked == ["gemini-2.9-flash"], str(many.asked))
+            check("and the message names its own limit",
+                  str(llm.LESSON_TIMEOUT) in str(error), str(error))
+
+        many = Many("429 RESOURCE_EXHAUSTED quota")
+        llm._gemini_client = lambda: type("C", (), {"models": many})()
+        try:
+            llm._gemini_generate("hi", None)
+            check("every model out of requests fails", False, "it answered")
+        except llm.QuotaError:
+            check("no more than MAX_MODELS models are asked",
+                  len(many.asked) == llm.MAX_MODELS, str(many.asked))
+            check("the model list is fetched once per request", many.listed == 1, str(many.listed))
+    finally:
+        llm._gemini_client, llm.model_name = saved[:2]
+        llm._resolved.clear(); llm._resolved.update(saved[2])
+        llm.TIMEOUT = saved[3]
 
 
 def test_other_sites():
@@ -1384,6 +1631,7 @@ def test_other_sites():
     from http.server import ThreadingHTTPServer
     os.environ["COACH_OPEN"] = "0"
     import web
+    from coach import book
     web = importlib.reload(web)
     web.db = db
     server = ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)

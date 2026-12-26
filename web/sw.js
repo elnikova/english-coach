@@ -130,13 +130,15 @@ async function dataFirst(request, url) {
   try {
     const response = await fetch(request);
     if (response.status >= 500) throw new Error('the app answered ' + response.status);
-    if (response.ok && DATA_PATHS.includes(url.pathname)) {
+    // Only the bare path is the snapshot. /api/book?kind=gap is one sheet, not
+    // the overview, and must neither overwrite it nor be answered with it.
+    if (response.ok && !url.search && DATA_PATHS.includes(url.pathname)) {
       await cache.put(url.pathname, response.clone());
       await stamp(cache);
     }
     return response;
   } catch (error) {
-    const cached = await cache.match(url.pathname);
+    const cached = url.search ? null : await cache.match(url.pathname);
     if (cached) return fromCache(cached);
     if (url.pathname === '/api/review') return reviewFromCache(url, cache);
     return new Response(JSON.stringify({error: 'offline'}),

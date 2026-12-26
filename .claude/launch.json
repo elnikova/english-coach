@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "english-coach",
+      "runtimeExecutable": ".venv/Scripts/python.exe",
+      "runtimeArgs": ["web.py"],
+      "env": { "COACH_OPEN": "0", "COACH_PORT": "8010", "COACH_HOST": "127.0.0.1" },
+      "port": 8010
+    }
+  ]
+}

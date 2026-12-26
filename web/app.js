@@ -344,12 +344,10 @@ const TITLES = {
   warmup: ['Warm-up', 'One sheet a day, built from your own cards. Nothing to choose from — '
                       + 'you write the answer yourself.'],
   quiz: ['Quiz', 'Quizzes are built from your vocabulary and use no model requests.'],
-  stats: ['Stats', 'What you did, what the vocabulary is made of, and how this device is holding it.'],
+  stats: ['Progress', 'How your practice is going and what your vocabulary is made of.'],
   verbs: ['Irregular verbs', 'Grouped by what the forms do, not by the alphabet — '
                              + 'put, cut and shut behave the same, so they sit together.'],
-  book: ['Exercises', '4000 Essential English Words, Book 1 — thirty units of twenty words. '
-                      + 'Two drills come from your own cards and change when you edit them; '
-                      + 'the other three are the book\u2019s own. Every answer is kept.'],
+  book: ['Exercises', 'Pick an exercise and practise twenty words at a time.'],
   chat: ['Coach', 'Write or speak in English — the coach replies and corrects your mistakes.'],
   assistant: ['Assistant', 'Describe a task in your own words. It checks the vocabulary first '
                            + 'and writes only after you confirm.'],
@@ -438,20 +436,22 @@ async function refreshStats() {
    900 cards left is disheartening; this is the one place that shows movement. */
 function drawToday() {
   const t = meta.today;
-  if (!t) return;
-  const cards = (count) => `${count} ${count === 1 ? 'card' : 'cards'}`;
-  const body = [
-    h('div', {class: 't-label'}, 'Today'),
-    h('div', {class: 't-main'}, t.done ? cards(t.done) : 'Nothing yet'),
-    h('div', {class: 't-sub'},
-      t.done ? `${t.learned} learned · ${t.postponed} put off`
-             : meta.due ? `${cards(meta.due)} waiting` : 'Nothing is due'),
-    t.warmup ? h('div', {class: 't-sub'}, `${t.warmup} right in the warm-up`) : null,
-    t.streak > 1 ? h('div', {class: 't-sub t-streak'}, `${t.streak} days in a row`) : null,
-  ];
   const box = $('st-today');
-  if (!box) return;                      // only the statistics page shows this
-  box.replaceChildren(...body.filter(Boolean));
+  if (!t || !box) return;                // only the statistics page shows this
+  const cards = (count) => `${count} ${count === 1 ? 'card' : 'cards'}`;
+  const done = [t.learned && `${t.learned} learned`, t.postponed && `${t.postponed} put off`,
+                t.warmup && `${t.warmup} right in the warm-up`].filter(Boolean);
+  box.replaceChildren(
+    h('div', {class: 'st-today-main'},
+      h('div', {class: 'st-kicker'}, 'Today'),
+      h('div', {class: 'st-big'}, t.done ? `${cards(t.done)} reviewed` : 'Nothing reviewed yet'),
+      h('div', {class: 'st-sub'}, done.length ? done.join(' · ')
+        : meta.due ? `${cards(meta.due)} are waiting for you.` : 'Nothing is due today.'),
+      meta.due ? h('button', {class: 'btn primary sm st-go', type: 'button',
+                              onclick: () => openView('review')}, 'Start review') : null),
+    h('div', {class: 'st-streak' + (t.streak ? '' : ' st-streak-none')},
+      h('div', {class: 'st-streak-n'}, String(t.streak)),
+      h('div', {class: 'st-streak-l'}, t.streak === 1 ? 'day in a row' : 'days in a row')));
 }
 
 /* Collapsing the filters. The button only appears on a narrow screen — CSS
@@ -564,8 +564,7 @@ $('list-form').addEventListener('submit', async (e) => {
       if (res.existed) { known++; note(`${res.term} — already in your vocabulary`, 'muted'); }
       else {
         created++; spent = true;
-        const extra = (res.added || []).length ? ` · with it: ${res.added.join(', ')}` : '';
-        note(`${res.term}${extra}`, 'ok-line');
+        note(res.term, 'ok-line');
       }
     } catch (err) { failed++; spent = true; note(`${term} — ${err.message}`, 'bad-line'); }
     // Pause only after a real model request, and not after the last word
@@ -956,34 +955,26 @@ function focusWord(term) {
   card.classList.remove('flash'); void card.offsetWidth; card.classList.add('flash');
   return true;
 }
-/** Jump to a related word: if it is not in the vocabulary yet, make the card first. */
-async function goToRelative(term, chip) {
-  if (findWord(term)) return revealWord(term);
-  const label = chip.textContent;
-  chip.disabled = true; chip.textContent = 'Adding…';
-  try {
-    const r = await api('/api/words', {body: {term}});
-    await loaders.words();
-    revealWord(r.term || term);
-  } catch (err) {
-    chip.disabled = false; chip.textContent = label;
-    showError($('w-error'), err);
-  }
+/* Word family and synonyms are words, not cards. The model lists them with
+   every card; one that already has a card of its own is a link to it, the
+   rest are plain text — nothing is made from them unless she adds it herself. */
+function relatedWords(items) {
+  return h('div', {class: 'rel-list'}, items.map((rel) => {
+    const own = rel.term && findWord(rel.term);
+    const hint = [rel.translation_uk, rel.note_uk].filter(Boolean).join(' — ');
+    const pos = rel.part_of_speech && h('span', {class: 'pos'}, rel.part_of_speech);
+    return own
+      ? h('button', {class: 'rel rel-link', type: 'button', title: hint ? `${hint} · open the card` : 'Open the card',
+                     onclick: (e) => { e.preventDefault(); revealWord(own.term); }},
+          h('span', {class: 'rel-term'}, rel.term), pos)
+      : h('span', {class: 'rel', title: hint}, h('span', {class: 'rel-term'}, rel.term), pos);
+  }));
 }
-/** The list of related words or synonyms, each one clickable. */
 function relatedBlock(w, key, label) {
   const items = w[key] || [];
   if (!items.length) return null;
   return h('div', {style: 'margin-top:14px'},
-    h('span', {class: 'label'}, label),
-    h('div', {class: 'family'}, items.map((rel) => {
-      const hint = [rel.translation_uk, rel.note_uk].filter(Boolean).join(' — ');
-      return h('button', {class: 'fam', type: 'button', title: hint,
-        onclick: (e) => { e.preventDefault(); goToRelative(rel.term, e.currentTarget); }},
-        h('span', null, rel.term),
-        rel.part_of_speech && h('span', {class: 'pos'}, rel.part_of_speech),
-        h('span', {class: 'go'}, '→'));
-    })));
+    h('span', {class: 'label'}, label), relatedWords(items));
 }
 /** A short card with no examples, or an old one with no lists — filled out in one request. */
 function enrichBlock(w) {
@@ -1344,9 +1335,7 @@ $('word-form').addEventListener('submit', async (e) => {
     await loaders.words();
     // The filters stay as they were; a card they hide is offered, not forced into view
     const visible = focusWord(r.term);
-    const text = r.existed ? `“${r.term}” was already in your vocabulary`
-      : !visible ? `“${r.term}” added`
-      : (r.added || []).length ? `Also added: ${r.added.join(', ')}` : '';
+    const text = r.existed ? `“${r.term}” was already in your vocabulary` : visible ? '' : `“${r.term}” added`;
     // Not in the list at all: the word is saved, but the list could not be reloaded
     const hidden = !visible && !!findWord(r.term);
     $('w-note').replaceChildren(visible ? text
@@ -1490,9 +1479,9 @@ function relatedList(w, key, label) {
   if (!items.length) return null;
   return h('div', {style: 'margin-top:14px'},
     h('span', {class: 'label'}, label),
-    h('div', {class: 'family'}, items.map((rel) =>
-      h('span', {class: 'fam flat', title: rel.translation_uk || ''},
-        h('span', null, rel.term),
+    h('div', {class: 'rel-list'}, items.map((rel) =>
+      h('span', {class: 'rel', title: rel.translation_uk || ''},
+        h('span', {class: 'rel-term'}, rel.term),
         rel.part_of_speech && h('span', {class: 'pos'}, rel.part_of_speech)))));
 }
 function reviewBack(w, side) {
@@ -1830,54 +1819,82 @@ loaders.review = async () => {
 };
 
 // ---------- Statistics ----------
-/* One page for the numbers, so that Review can be nothing but cards. What the
-   sidebar used to show in four lines lives here with the rest: what was done
-   today, the last eight weeks, the shape of the vocabulary, and this device. */
-const ST_DAY = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
+/* One page for the numbers, so that Review can be nothing but cards. It reads
+   top to bottom from now to always: today and the streak, the last eight
+   weeks, how much of the vocabulary is learned, what it is made of, and last
+   of all this device, folded away because it is a check, not a statistic. */
+const ST_ROWS = ['Mon', '', 'Wed', '', 'Fri', '', ''];
 
-function stNumber(label, value, note) {
-  return h('div', {class: 'st-num'},
-    h('div', {class: 'st-n'}, String(value)),
-    h('div', {class: 'st-l'}, label),
-    note ? h('div', {class: 'st-note muted small'}, note) : null);
+/* Eight weeks as a calendar: a week a column, a day a square, darker for a
+   busier day. Unlike a bar chart it still reads when most days are empty. */
+function stCalendar(days) {
+  const total = (d) => d.learned + d.postponed + d.warmup;
+  const top = Math.max(1, ...days.map(total));
+  const first = new Date(days[0].day + 'T00:00:00');
+  const lead = (first.getDay() + 6) % 7;            // Monday is the first row
+  const cells = Array.from({length: lead}, () => h('span', {class: 'st-day st-pad'}));
+  for (const d of days) {
+    const n = total(d);
+    const step = n ? Math.min(4, Math.ceil((n / top) * 4)) : 0;
+    const when = new Date(d.day + 'T00:00:00')
+      .toLocaleDateString('en-GB', {weekday: 'short', day: 'numeric', month: 'short'});
+    cells.push(h('span', {class: `st-day st-l${step}`,
+      title: n ? `${when}: ${d.learned} learned, ${d.postponed} put off, ${d.warmup} in the warm-up`
+               : `${when}: nothing`}));
+  }
+  const sum = (key) => days.reduce((n, d) => n + d[key], 0);
+  const active = days.filter((d) => total(d)).length;
+  const fact = (n, label) => h('div', {class: 'st-fact'},
+    h('b', {}, String(n)), h('span', {}, label));
+  return h('div', {class: 'st-activity'},
+    h('div', {class: 'st-cal'},
+      h('div', {class: 'st-rows'}, ...ST_ROWS.map((r) => h('span', {}, r))),
+      h('div', {class: 'st-days'}, ...cells)),
+    h('div', {class: 'st-facts'},
+      fact(active, `of ${days.length} days with practice`),
+      fact(sum('learned'), 'cards learned'),
+      fact(sum('postponed'), 'put off for later'),
+      fact(sum('warmup'), 'right in the warm-up')),
+    h('div', {class: 'st-scale muted small'}, 'Less',
+      ...[0, 1, 2, 3, 4].map((i) => h('span', {class: `st-day st-l${i}`})), 'More'));
 }
 
-/* Eight weeks of activity as one row of bars. Drawn by hand rather than with a
-   chart library: it is forty-odd rectangles, and the page stays offline-safe. */
-function stChart(days) {
-  const top = Math.max(1, ...days.map((d) => d.learned + d.postponed + d.warmup));
-  const bars = days.map((d) => {
-    const total = d.learned + d.postponed + d.warmup;
-    const date = new Date(d.day + 'T00:00:00');
-    const title = total
-      ? `${d.day}: ${d.learned} learned, ${d.postponed} put off, ${d.warmup} in the warm-up`
-      : `${d.day}: nothing`;
-    const piece = (n, cls) => n
-      ? h('span', {class: 'st-part ' + cls, style: `height:${(n / top) * 100}%`}) : null;
-    return h('span', {class: 'st-bar' + (total ? '' : ' st-empty'), title},
-      h('span', {class: 'st-stack'},
-        piece(d.warmup, 'st-warm'), piece(d.postponed, 'st-off'), piece(d.learned, 'st-done')),
-      h('span', {class: 'st-tick'}, ST_DAY[date.getDay()]));
-  });
-  return h('div', {class: 'st-chart'},
-    h('div', {class: 'st-bars'}, ...bars),
-    h('div', {class: 'row st-key'},
-      h('span', null, h('i', {class: 'st-done'}), 'learned'),
-      h('span', null, h('i', {class: 'st-off'}), 'put off'),
-      h('span', null, h('i', {class: 'st-warm'}), 'warm-up'),
-      h('span', {class: 'muted small'}, `last ${days.length} days · busiest ${top}`)));
+/** How much of the vocabulary is learned, as one bar and a few plain numbers. */
+function stVocabulary() {
+  const share = meta.words ? (meta.learned / meta.words) * 100 : 0;
+  const pct = share > 0 && share < 1 ? '<1' : String(Math.round(share));
+  const item = (n, label, note) => h('div', {class: 'st-item'},
+    h('b', {}, String(n)), h('span', {}, label), note ? h('em', {}, note) : null);
+  return h('div', {class: 'card st-vocab'},
+    h('h3', {class: 'sec'}, 'Your vocabulary'),
+    h('div', {class: 'st-big'}, `${meta.learned} of ${meta.words} learned`,
+      h('span', {class: 'st-pct'}, ` · ${pct}%`)),
+    h('div', {class: 'st-meter', role: 'img', 'aria-label': `${pct}% learned`},
+      h('span', {style: `width:${Math.max(share, meta.learned ? 0.6 : 0)}%`})),
+    h('div', {class: 'st-items'},
+      item(meta.study, 'still in study'),
+      item(meta.due, 'due today'),
+      item(meta.postponed, 'put off'),
+      item(meta.favorites, 'favourites'),
+      item(meta.incomplete, 'only a translation',
+           meta.incomplete ? 'Fill them in on Vocabulary' : ''),
+      item(meta.materials, 'lessons')));
 }
 
-/** A labelled row of proportional bars: levels, parts of speech. */
-function stSplit(title, pairs) {
+/** A labelled list of proportional bars: levels, parts of speech, months. */
+function stSplit(title, pairs, cls = '') {
   const top = Math.max(1, ...pairs.map(([, n]) => n));
-  return h('div', {class: 'card'},
+  return h('div', {class: 'card ' + cls},
     h('h3', {class: 'sec'}, title),
     h('div', {class: 'st-split'}, ...pairs.flatMap(([name, n]) => [
       h('span', {class: 'st-split-l'}, name),
       h('span', {class: 'st-split-bar'}, h('span', {style: `width:${(n / top) * 100}%`})),
       h('span', {class: 'st-split-n'}, String(n))])));
 }
+
+/** "2024-11" as "Nov 2024". */
+const stMonth = (key) => new Date(key + '-01T00:00:00')
+  .toLocaleDateString('en-GB', {month: 'short', year: 'numeric'});
 
 loaders.stats = async () => {
   const body = $('st-body');
@@ -1887,30 +1904,26 @@ loaders.stats = async () => {
     const data = await api('/api/progress');
     $('st-error').hidden = true;
     const shape = data.shape;
-    const added = shape.added.slice(-6).map((row) => [row.day, row.n]);
+    // the long tail of parts of speech goes into one line rather than ten short bars
+    const parts = Object.entries(shape.parts);
+    const main = parts.slice(0, 7);
+    const rest = parts.slice(7).reduce((n, [, c]) => n + c, 0);
+    if (rest) main.push(['other', rest]);
 
     body.replaceChildren(
-      h('div', {class: 'card'}, h('div', {class: 'today', id: 'st-today'})),
+      h('div', {class: 'card st-today', id: 'st-today'}),
       h('div', {class: 'card'},
         h('h3', {class: 'sec'}, 'The last eight weeks'),
-        stChart(data.days)),
-      h('div', {class: 'card'},
-        h('h3', {class: 'sec'}, 'The vocabulary'),
-        h('div', {class: 'st-nums'},
-          stNumber('cards in all', meta.words),
-          stNumber('still in study', meta.study),
-          stNumber('learned', meta.learned),
-          stNumber('due today', meta.due),
-          stNumber('put off', meta.postponed),
-          stNumber('favourites', meta.favorites),
-          stNumber('only a translation', meta.incomplete,
-                   meta.incomplete ? 'Fill them in on the Vocabulary page' : ''),
-          stNumber('lessons', meta.materials))),
-      stSplit('By level', Object.entries(shape.levels)),
-      stSplit('By part of speech', Object.entries(shape.parts)),
-      added.length ? stSplit('Cards added, by month', added) : null,
-      h('div', {class: 'card'},
-        h('h3', {class: 'sec'}, 'This device'),
+        stCalendar(data.days)),
+      stVocabulary(),
+      h('div', {class: 'st-pair'},
+        stSplit('By level', Object.entries(shape.levels)),
+        stSplit('By part of speech', main)),
+      shape.added.length
+        ? stSplit('Cards added', shape.added.slice(-6).map((r) => [stMonth(r.day), r.n])) : null,
+      h('details', {class: 'card st-device'},
+        h('summary', {}, h('span', {class: 'sec'}, 'This device'),
+          h('span', {class: 'muted small'}, 'offline mode, voices, accent')),
         h('div', {class: 'diag', id: 'st-device'})));
     drawToday();
     await drawDiagnostics();
@@ -1923,96 +1936,26 @@ loaders.stats = async () => {
 // ---------- Irregular verbs ----------
 /* These are usually printed alphabetically, which is the worst order to learn
    them in: put, cut and shut behave identically and sit pages apart. The
-   server groups them by what the forms do, easiest group first. This draws
-   the groups, and can hide the two forms so they are typed instead of read. */
-let ivData = null, ivGroup = '', ivMine = false, ivPractise = false;
-const ivAnswers = new Map();        // base -> 'right' | 'wrong' | 'shown'
-
-/** A few verbs accept two forms (learnt / learned); either one is right. */
-const ivSame = (given, wanted) => {
-  const tidy = (s) => String(s).toLowerCase().replace(/[’']/g, "'").replace(/\s+/g, ' ').trim();
-  return wanted.split('/').map(tidy).filter(Boolean).includes(tidy(given));
-};
+   server groups them by what the forms do, easiest group first; this draws
+   the groups, narrowed by the search box. */
+let ivData = null, ivGroup = '';
 
 const ivShown = () => (ivData ? ivData.groups.filter((g) => !ivGroup || g.key === ivGroup) : []);
 
 function ivMatches(verb, query) {
-  if (ivMine && !verb.known) return false;
   if (!query) return true;
   return [verb.base, verb.past, verb.participle, verb.uk]
     .some((field) => field.toLowerCase().includes(query));
 }
 
-function ivDrawProgress() {
-  const box = $('iv-progress');
-  if (!ivPractise) {
-    box.textContent = ivData ? `${ivData.known} of ${ivData.total} are in your vocabulary` : '';
-    return;
-  }
-  let answered = 0, right = 0, looked = 0;
-  for (const state of ivAnswers.values()) {
-    answered++;
-    if (state === 'right') right++;
-    if (state === 'shown') looked++;
-  }
-  box.textContent = `${answered} of ${ivData.total} · ${right} right`
-    + (looked ? ` · ${looked} looked up` : '');
-}
-
-/** One verb. In practice mode the two forms become boxes to fill in. */
+/** One verb: the three forms in a row, the translation, and a note if it has one. */
 function ivRow(verb) {
-  const row = h('div', {class: 'iv-row' + (verb.known ? ' iv-known' : '')});
-  const name = h('span', {class: 'iv-base'}, verb.base, ' ', speakButton(verb.base));
-  if (!ivPractise) {
-    row.append(name,
-      h('span', {class: 'iv-form'}, verb.past),
-      h('span', {class: 'iv-form'}, verb.participle),
-      h('span', {class: 'iv-uk'}, verb.uk));
-    if (verb.note) row.append(h('span', {class: 'iv-note'}, verb.note));
-    return row;
-  }
-
-  const past = h('input', {type: 'text', 'aria-label': `Past of ${verb.base}`, autocomplete: 'off',
-                           autocapitalize: 'none', spellcheck: 'false'});
-  const third = h('input', {type: 'text', 'aria-label': `Participle of ${verb.base}`,
-                            autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false'});
-  const verdict = h('span', {class: 'iv-verdict'});
-  const settle = (state) => {
-    ivAnswers.set(verb.base, state);
-    row.classList.remove('iv-right', 'iv-wrong', 'iv-looked');
-    row.classList.add(state === 'right' ? 'iv-right' : state === 'shown' ? 'iv-looked' : 'iv-wrong');
-    past.disabled = third.disabled = true;
-    verdict.replaceChildren(
-      state === 'right' ? '✓' : state === 'shown' ? `👁 ${verb.past} · ${verb.participle}`
-                                                  : `✗ ${verb.past} · ${verb.participle}`);
-    ivDrawProgress();
-  };
-  const check = () => {
-    if (ivAnswers.has(verb.base)) return;
-    if (!past.value.trim() || !third.value.trim()) return;   // still being filled in
-    settle(ivSame(past.value, verb.past) && ivSame(third.value, verb.participle)
-      ? 'right' : 'wrong');
-  };
-  for (const field of [past, third]) {
-    field.addEventListener('blur', check);
-    field.addEventListener('keydown', (e) => {
-      if (e.key !== 'Enter') return;
-      e.preventDefault();
-      if (field === past) return third.focus();
-      check();
-    });
-  }
-  const give = h('button', {class: 'wu-eye', type: 'button', onclick: () => {
-    past.value = verb.past; third.value = verb.participle; settle('shown');
-  }}, 'Show');
-
-  row.append(name, past, third, h('span', {class: 'iv-uk'}, verb.uk), verdict, give);
-  const already = ivAnswers.get(verb.base);
-  if (already) {
-    past.value = verb.past; third.value = verb.participle;
-    if (already === 'wrong') { past.value = ''; third.value = ''; }
-    settle(already);
-  }
+  const row = h('div', {class: 'iv-row'},
+    h('span', {class: 'iv-base'}, verb.base, ' ', speakButton(verb.base)),
+    h('span', {class: 'iv-form'}, verb.past),
+    h('span', {class: 'iv-form'}, verb.participle),
+    h('span', {class: 'iv-uk'}, verb.uk));
+  if (verb.note) row.append(h('span', {class: 'iv-note'}, verb.note));
   return row;
 }
 
@@ -2025,9 +1968,12 @@ function ivDraw() {
     all += counts[group.key];
   }
   if (ivGroup && !counts[ivGroup]) ivGroup = '';
-  segment($('iv-groups'), [['', 'All', all],
-      ...ivData.groups.map((g) => [g.key, g.title, counts[g.key], !counts[g.key]])],
-    ivGroup, (value) => { ivGroup = value; ivDraw(); });
+  // Six patterns are too many for a row of tabs: one list, with the counts in it
+  const pick = $('iv-groups');
+  pick.replaceChildren(h('option', {value: ''}, `All patterns (${all})`),
+    ...ivData.groups.map((g) => h('option', {value: g.key, disabled: !counts[g.key]},
+                                  `${g.title} (${counts[g.key]})`)));
+  pick.value = ivGroup;
 
   const blocks = [];
   for (const group of ivShown()) {
@@ -2036,14 +1982,10 @@ function ivDraw() {
     blocks.push(h('div', {class: 'card iv-group'},
       h('h3', {class: 'sec'}, group.title),
       h('p', {class: 'muted small', style: 'margin:2px 0 12px'}, group.note_uk),
-      h('div', {class: 'iv-table' + (ivPractise ? ' iv-practise' : '')},
-        ...verbs.map(ivRow))));
+      h('div', {class: 'iv-table'}, ...verbs.map(ivRow))));
   }
   $('iv-list').replaceChildren(...(blocks.length ? blocks
-    : [h('div', {class: 'empty'}, ivMine
-        ? 'None of these verbs is in your vocabulary yet.'
-        : 'Nothing matches that.')]));
-  ivDrawProgress();
+    : [h('div', {class: 'empty'}, 'No verb matches that. Try its past form or its translation.')]));
 }
 
 loaders.verbs = async () => {
@@ -2057,38 +1999,25 @@ loaders.verbs = async () => {
 };
 
 $('iv-search').addEventListener('input', () => ivData && ivDraw());
-$('iv-mine').addEventListener('click', (e) => {
-  ivMine = !ivMine;
-  e.target.setAttribute('aria-pressed', String(ivMine));
-  e.target.classList.toggle('on', ivMine);
-  if (ivData) ivDraw();
-});
-$('iv-practise').addEventListener('click', (e) => {
-  ivPractise = !ivPractise;
-  e.target.setAttribute('aria-pressed', String(ivPractise));
-  e.target.classList.toggle('on', ivPractise);
-  e.target.textContent = ivPractise ? 'Show the forms' : 'Hide the forms';
-  if (!ivPractise) ivAnswers.clear();
-  if (ivData) ivDraw();
-});
+$('iv-groups').addEventListener('change', (e) => { ivGroup = e.target.value; if (ivData) ivDraw(); });
 
 // ---------- Book exercises ----------
-/* 4000 Essential English Words, Book 1: thirty units of twenty words.
+/* 4000 Essential English Words, Book 1. The first screen offers the kinds of
+   exercise; picking one opens a sheet of twenty drawn from the whole book,
+   what she has not seen first, then what she missed.
 
-   Two drills are built from her own cards, so an edited card changes the
-   exercise with it. Three more are the book's own — a choice between
-   sentences, a pair to spot, a clue to answer — which no card can produce,
-   so those are stored as they were read off the page.
-
-   Every answer is kept. Closing the tab, or coming back next week, leaves the
-   sheet exactly as she left it; Start over empties one drill. */
-let bkUnits = null, bkUnit = null, bkDrill = 'gap';
+   Two kinds are built from her own cards, so an edited card changes the
+   exercise with it. Three are the book's own — a choice between sentences, a
+   pair to spot, a clue to answer — which no card can produce, so those are
+   stored as they were read off the page. Every answer is kept on the server;
+   the sheet itself stays until Next sheet. */
+let bkOverview = null, bkSheet = null, bkDrill = 'gap';
 const BK_DRILLS = {
-  gap: ['Fill the gap', 'The word is cut out of the sentence on its card.'],
-  clue: ['Name the word', 'The English definition, with the word itself hidden.'],
-  choose: ['Choose', 'Which one makes sense — the book’s own exercise.'],
-  pick2: ['Find the pair', 'Two of the four go together — the book says which way.'],
-  puzzle: ['Puzzle clue', 'Replace the words in bold with one word.'],
+  gap: ['Fill the gap', 'Write the missing word into each sentence. Click a word in the box to cross it out.'],
+  clue: ['Name the word', 'Read the definition and write the word it describes.'],
+  choose: ['Choose', 'Pick the answer that makes sense.'],
+  pick2: ['Find the pair', 'Two of the four go together the way the question says.'],
+  puzzle: ['One word for it', 'Replace the words in bold with one word.'],
 };
 
 const bkSame = (given, wanted) => {
@@ -2096,47 +2025,34 @@ const bkSame = (given, wanted) => {
   return tidy(given) === tidy(wanted);
 };
 
-const bkItems = () => (bkUnit ? bkUnit[bkDrill] || [] : []);
-const bkCount = (kind) => (bkUnit && bkUnit.progress[kind]) || {total: 0, answered: 0, right: 0};
-
 function bkDrawProgress() {
-  if (!bkUnit) {
-    const started = bkUnits
-      ? bkUnits.units.filter((u) => Object.values(u.drills).some((d) => d.answered)).length : 0;
-    $('bk-progress').textContent = bkUnits
-      ? `${bkUnits.have} of ${bkUnits.words} words are in your vocabulary`
-        + ` · ${bkUnits.exercises} exercises from the book`
-        + (started ? ` · ${started} of 30 units started` : '') : '';
-    return;
+  if (!bkSheet) return;
+  let answered = 0, right = 0;
+  for (const item of bkSheet.items) {
+    if (!item.given) continue;
+    answered++;
+    if (item.given.state === 'right') right++;
   }
-  const {total, answered, right} = bkCount(bkDrill);
-  const shown = bkCount(bkDrill).shown || 0;
-  $('bk-progress').textContent = answered
-    ? `${answered} of ${total} · ${right} right` + (shown ? ` · ${shown} looked up` : '')
-    : `${total} to go`;
+  $('bk-progress').textContent = `${answered} of ${bkSheet.items.length}`
+    + (answered ? ` · ${right} right` : '');
 }
 
-/** Record one answer. The tally comes back from the server, so the numbers on
-    the page and the numbers in the database can never drift apart. */
 async function bkKeep(item, state, typed) {
-  item.given = {typed, state};
+  item.given = {state, typed};
   try {
-    const res = await api('/api/book/answer',
-      {body: {unit: bkUnit.unit, kind: bkDrill, item: item.id, typed, state}});
-    bkUnit.progress = res.progress;
-    const row = bkUnits && bkUnits.units.find((u) => u.unit === bkUnit.unit);
-    if (row && row.drills[bkDrill]) Object.assign(row.drills[bkDrill], res.progress[bkDrill]);
+    await api('/api/book/answer',
+      {body: {unit: item.unit, kind: bkDrill, item: item.id, typed, state}});
+    bkOverview = null;                 // its tallies are out of date now
     $('bk-error').hidden = true;
   } catch (err) { showError($('bk-error'), err); }
   bkDrawProgress();
-  bkDrawDrills();
 }
 
 const bkVerdict = (state, answer) => (state === 'right' ? '✓'
   : h('span', {}, state === 'shown' ? '👁 ' : '✗ ', h('b', {}, answer), ' ',
       speakButton(String(answer).replace(/\*\*/g, ''))));
 
-/** The sentence of a puzzle clue, with the part to replace in bold. */
+/** The sentence of a one-word exercise, with the part to replace in bold. */
 function bkBold(text) {
   const out = [];
   for (const [i, piece] of String(text).split('**').entries()) {
@@ -2145,13 +2061,23 @@ function bkBold(text) {
   return out;
 }
 
-/** An exercise answered by typing: the gap, the definition, the puzzle clue. */
+/** An exercise answered by typing: the gap, the definition, the one-word swap. */
 function bkTyped(item) {
   const row = h('div', {class: 'bk-row'});
-  const prompt = h('p', {class: 'bk-prompt'},
-    ...(bkDrill === 'puzzle' ? bkBold(item.prompt) : [item.prompt]));
   const box = h('input', {type: 'text', autocomplete: 'off', autocapitalize: 'none',
                           spellcheck: 'false', 'aria-label': 'The word that fits'});
+  // In a gap-fill the box stands where the word was cut out, so the sentence
+  // is read and written in one go; the other drills keep it under the prompt.
+  const [before, ...after] = String(item.prompt).split('____');
+  // A definition hides the word too, so Name the word writes it in the same place;
+  // one that never names its word gets the box at the end of its line instead
+  const inline = (bkDrill === 'gap' || bkDrill === 'clue') && after.length > 0;
+  const trailing = bkDrill === 'clue' && !inline;
+  if (inline || trailing) { box.classList.add('bk-inline'); row.classList.add('bk-row-inline'); }
+  const prompt = h('p', {class: 'bk-prompt'},
+    ...(inline ? [before, box, after.join('____')]
+        : trailing ? [item.prompt, h('span', {class: 'bk-arrow', 'aria-hidden': 'true'}, ' → '), box]
+        : bkDrill === 'puzzle' ? bkBold(item.prompt) : [item.prompt]));
   const verdict = h('span', {class: 'bk-verdict'});
   const uk = h('span', {class: 'bk-uk'});
   const give = h('button', {class: 'wu-eye', type: 'button', onclick: () => {
@@ -2179,11 +2105,11 @@ function bkTyped(item) {
     if (e.key !== 'Enter') return;
     e.preventDefault();
     check();
-    const next = $('bk-list').querySelector('.bk-answer input:not([disabled])');
+    const next = $('bk-list').querySelector('.bk-row input:not([disabled])');
     if (next) next.focus();
   });
 
-  row.append(prompt, h('div', {class: 'bk-answer'}, box, verdict, uk, give));
+  row.append(prompt, h('div', {class: 'bk-answer'}, inline || trailing ? null : box, verdict, uk, give));
   if (item.given) {
     box.value = item.given.state === 'wrong' ? item.given.typed : item.answer;
     settle(item.given.state, item.given.typed);
@@ -2247,113 +2173,90 @@ function bkPicked(item) {
   return row;
 }
 
-/** Cross a word off the bank the moment it is placed, so the choice narrows. */
-function bkMarkBank(word) {
+/* The word box. A word is crossed off by hand — a click, as with a pencil —
+   and on its own once it is placed right. Crossing is a note for this sheet
+   only, so it lives with the sheet and goes when Next sheet comes. */
+function bkCross(word, on) {
+  const crossed = bkSheet.crossed || (bkSheet.crossed = new Set());
+  // A word already placed right stays crossed. Clicking it takes the focus out
+  // of a box, the box is checked first and crosses the word, and the click
+  // that follows would otherwise uncross it at once.
+  const placed = bkSheet.items.some((i) => i.answer === word && i.given && i.given.state === 'right');
+  if (on === undefined) on = placed || !crossed.has(word);
+  on ? crossed.add(word) : crossed.delete(word);
   for (const chip of $('bk-list').querySelectorAll('.bk-word')) {
-    if (chip.textContent === word) chip.classList.add('bk-used');
+    if (chip.dataset.word === word) {
+      chip.classList.toggle('bk-used', on);
+      chip.setAttribute('aria-pressed', String(on));
+    }
   }
 }
+const bkMarkBank = (word) => bkCross(word, true);
 
-function bkDrawDrills() {
-  const have = Object.keys(BK_DRILLS).filter((k) => bkUnit && (bkUnit[k] || []).length);
-  if (!have.includes(bkDrill)) bkDrill = have[0] || 'gap';
-  segment($('bk-drills'), have.map((kind) => {
-    const {total, answered, right} = bkCount(kind);
-    const label = BK_DRILLS[kind][0] + (answered ? ` ${right}/${answered}` : '');
-    return [kind, label, total];
-  }), bkDrill, (value) => { bkDrill = value; bkDrawUnit(); });
-}
-
-/** The thirty units, with how much of each is known and how far it is answered. */
-function bkDrawUnits() {
-  $('bk-back').hidden = true;
-  $('bk-drills').hidden = true;
-  $('bk-reset').hidden = true;
-  $('bk-where').textContent = '';
-  const cards = bkUnits.units.map((u) => {
-    const answered = Object.values(u.drills).reduce((n, d) => n + d.answered, 0);
-    const total = Object.values(u.drills).reduce((n, d) => n + d.total, 0);
-    const marks = Object.entries(u.drills).filter(([, d]) => d.answered).map(([kind, d]) =>
-      h('span', {class: 'bk-mark'}, `${BK_DRILLS[kind][0]} ${d.right}/${d.answered}`));
-    return h('button', {class: 'bk-unit' + (total && answered >= total ? ' bk-done' : ''),
-                        type: 'button', onclick: () => bkOpen(u.unit)},
-      h('b', {}, 'Unit ' + u.unit),
-      h('span', {class: 'muted small'}, `${u.learned} of ${u.words} learned`),
-      h('div', {class: 'bk-bar'},
-        h('i', {style: `width:${Math.round(100 * u.learned / Math.max(u.words, 1))}%`})),
-      h('span', {class: 'muted small'}, `${answered} of ${total} exercises done`),
-      marks.length ? h('div', {class: 'bk-marks'}, ...marks) : null);
+/** The first screen: one card a kind of exercise, with how far it has got. */
+function bkDrawKinds() {
+  bkSheet = null;
+  document.querySelector('#book .bk-top').hidden = true;
+  const cards = Object.entries(BK_DRILLS).map(([kind, [title, hint]]) => {
+    const tally = bkOverview.kinds[kind] || {total: 0, answered: 0, right: 0};
+    return h('button', {class: 'bk-kind', type: 'button', disabled: !tally.total,
+                        onclick: () => bkOpen(kind)},
+      h('b', {}, title),
+      h('span', {class: 'muted small'}, hint),
+      h('span', {class: 'bk-count'}, tally.answered
+        ? `${tally.right} right of ${tally.answered} done · ${tally.total} in all`
+        : `${tally.total} exercises`));
   });
-  $('bk-list').replaceChildren(h('div', {class: 'bk-units'}, ...cards));
-  bkDrawProgress();
+  $('bk-list').replaceChildren(h('div', {class: 'bk-kinds'}, ...cards));
 }
 
-/** One unit: the word bank where it helps, then the exercises. */
-function bkDrawUnit() {
-  $('bk-back').hidden = false;
-  $('bk-drills').hidden = false;
-  $('bk-reset').hidden = !bkCount(bkDrill).answered;
-  $('bk-where').textContent = `Unit ${bkUnit.unit}`;
-  bkDrawDrills();
-  const blocks = [];
-  const items = bkItems();
-  blocks.push(h('p', {class: 'muted small bk-hint'}, BK_DRILLS[bkDrill][1]));
-  if (bkDrill === 'gap' && bkUnit.bank.length) {
+/** A sheet: the word box where it helps, then the exercises. */
+function bkDrawSheet() {
+  document.querySelector('#book .bk-top').hidden = false;
+  const items = bkSheet.items;
+  const blocks = [h('h3', {class: 'sec bk-title'}, BK_DRILLS[bkDrill][0]),
+                  h('p', {class: 'muted small bk-hint'}, BK_DRILLS[bkDrill][1])];
+  if (bkDrill === 'gap' && bkSheet.bank && bkSheet.bank.length) {
+    const crossed = bkSheet.crossed || (bkSheet.crossed = new Set());
+    for (const i of items) if (i.given && i.given.state === 'right') crossed.add(i.answer);
     blocks.push(h('div', {class: 'card bk-bank'},
-      h('h3', {class: 'sec'}, 'Word bank'),
-      h('div', {class: 'bk-words'},
-        ...bkUnit.bank.map((w) => h('span', {class: 'bk-word'
-          + (items.some((i) => i.answer === w && i.given && i.given.state === 'right')
-             ? ' bk-used' : '')}, w)))));
+      h('div', {class: 'bk-words', role: 'group', 'aria-label': 'Words to use'},
+        ...bkSheet.bank.map((w) => h('button', {
+          type: 'button', class: 'bk-word' + (crossed.has(w) ? ' bk-used' : ''),
+          'data-word': w, 'aria-pressed': String(crossed.has(w)),
+          title: 'Cross out', onclick: () => bkCross(w)}, w)))));
   }
   const draw = (bkDrill === 'choose' || bkDrill === 'pick2') ? bkPicked : bkTyped;
   blocks.push(items.length
     ? h('div', {class: 'card'}, h('div', {class: 'bk-rows'}, ...items.map(draw)))
-    : h('div', {class: 'empty'}, 'Nothing to practise in this unit yet.'));
-  if (bkUnit.missing.length) {
-    blocks.push(h('p', {class: 'muted small'},
-      'Not in your vocabulary: ' + bkUnit.missing.join(', ')));
-  }
+    : h('div', {class: 'empty'}, 'Nothing to practise here yet.'));
   $('bk-list').replaceChildren(...blocks);
   bkDrawProgress();
 }
 
-async function bkOpen(number) {
+async function bkOpen(kind) {
+  bkDrill = kind;
   showSkeleton($('bk-list'), 6);
   try {
-    bkUnit = await api('/api/book?unit=' + number);
+    bkSheet = await api('/api/book?kind=' + kind);
     $('bk-error').hidden = true;
-    bkDrawUnit();
+    bkDrawSheet();
+    window.scrollTo(0, 0);
   } catch (err) { showError($('bk-error'), err); $('bk-list').replaceChildren(); }
 }
 
 loaders.book = async () => {
-  if (bkUnit) return bkDrawUnit();
-  if (bkUnits) return bkDrawUnits();
-  showSkeleton($('bk-list'), 6);
+  if (bkSheet) return bkDrawSheet();
+  showSkeleton($('bk-list'), 5);
   try {
-    bkUnits = await api('/api/book');
+    if (!bkOverview) bkOverview = await api('/api/book');
     $('bk-error').hidden = true;
-    bkDrawUnits();
+    bkDrawKinds();
   } catch (err) { showError($('bk-error'), err); $('bk-list').replaceChildren(); }
 };
 
-$('bk-back').addEventListener('click', () => {
-  bkUnit = null;
-  bkUnits = null;                      // the tallies changed while she was inside
-  loaders.book();
-});
-
-$('bk-reset').addEventListener('click', async () => {
-  if (!bkUnit) return;
-  try {
-    const res = await api('/api/book/clear', {body: {unit: bkUnit.unit, kind: bkDrill}});
-    bkUnit.progress = res.progress;
-    for (const item of bkItems()) item.given = null;
-    bkUnits = null;
-    bkDrawUnit();
-  } catch (err) { showError($('bk-error'), err); }
-});
+$('bk-back').addEventListener('click', () => { bkSheet = null; loaders.book(); });
+$('bk-next').addEventListener('click', () => bkOpen(bkDrill));
 
 // ---------- Quiz ----------
 loaders.quiz = () => {

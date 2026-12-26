@@ -26,6 +26,7 @@ from coach import db  # noqa: E402
 from coach.agent import EnglishCoach  # noqa: E402
 from coach.assistant import Assistant  # noqa: E402
 from coach.filler import filler  # noqa: E402
+from coach.llm import LlmError  # noqa: E402
 from coach import deck  # noqa: E402
 from coach import drills  # noqa: E402
 from coach import book  # noqa: E402
@@ -301,19 +302,9 @@ def material_update(material_id, data):
     return {"ok": True}
 
 
-def add_related_words(item: dict) -> list[str]:
-    """Related words and synonyms go straight into the vocabulary as short cards:
-    the term, its part of speech, a translation. No model requests — the full
-    card can be built later with the Complete this card button."""
-    added = []
-    for entry in list(item.get("family") or []) + list(item.get("synonyms") or []):
-        if db.add_light_word(entry, item.get("level", "B1"), item.get("category", "Other")):
-            added.append(str(entry.get("term", "")).strip())
-    return added
-
-
 def word_enrich(word_id, _=None):
-    """Fill out a short card: transcription, examples, related words, synonyms."""
+    """Fill out a short card: transcription, examples, and the lists of related
+    words and synonyms. The lists stay lists of words: no card is made from them."""
     rows = db.query("SELECT term FROM words WHERE id = ?", (word_id,))
     if not rows:
         raise ApiError(404, "Word not found")
@@ -321,8 +312,7 @@ def word_enrich(word_id, _=None):
     if not item:
         raise ApiError(500, "Could not complete the card")
     db.complete_word(word_id, item)
-    added = add_related_words(item)
-    return {"ok": True, "added": added, "word": db.get_word(word_id)}
+    return {"ok": True, "word": db.get_word(word_id)}
 
 
 def example_add(word_id, data):
@@ -378,7 +368,7 @@ def word_create(data):
     if existing:
         return {"ok": True, "term": existing["term"], "existed": True}
     db.add_word(item)
-    return {"ok": True, "term": item["term"], "existed": False, "added": add_related_words(item)}
+    return {"ok": True, "term": item["term"], "existed": False}
 
 
 def word_update(word_id, data):
@@ -484,7 +474,7 @@ def warmup_new(_=None):
 
 def book_answer(data):
     """Keep one answer to one exercise. The app checks it against the answer it
-    was given with the exercise; this is the copy that survives the tab closing."""
+    was given with the exercise; this is the copy that outlasts the sheet."""
     try:
         unit = int(data.get("unit", 0))
     except (TypeError, ValueError):
@@ -494,25 +484,12 @@ def book_answer(data):
     if not item:
         raise ApiError(400, "Which exercise?")
     try:
-        return {"progress": book.save_answer(unit, kind, item, typed, state)}
+        book.save_answer(unit, kind, item, typed, state)
     except KeyError:
         raise ApiError(404, "No such unit") from None
     except ValueError as err:
         raise ApiError(400, f"Unknown drill or verdict: {err}") from None
-
-
-def book_clear(data):
-    """Start one drill of one unit over."""
-    try:
-        unit = int(data.get("unit", 0))
-    except (TypeError, ValueError):
-        raise ApiError(400, "A unit is needed") from None
-    try:
-        return {"progress": book.clear(unit, str(data.get("kind", "")))}
-    except KeyError:
-        raise ApiError(404, "No such unit") from None
-    except ValueError:
-        raise ApiError(400, "Unknown drill") from None
+    return {"ok": True}
 
 
 def warmup_answer(data):
@@ -795,13 +772,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/irregulars":
             return irregular.listing()
         if path == "/api/book":
-            # params already holds plain strings: indexing one would keep
-            # only its first digit and turn unit 12 into unit 1
-            if unit := params.get("unit", ""):
-                if not unit.isdigit() or int(unit) not in book.BY_UNIT:
-                    raise ApiError(400, "No such unit")
-                return book.unit(int(unit))
-            return book.listing()
+            # params already holds plain strings, not lists
+            if kind := params.get("kind", ""):
+                if kind not in book.KINDS:
+                    raise ApiError(400, "No such exercise")
+                return book.sheet(kind)
+            return book.overview()
         if path == "/api/progress":
             return progress()
         raise ApiError(404, "Not found")
@@ -820,7 +796,6 @@ class Handler(BaseHTTPRequestHandler):
             "/api/warmup": warmup_new,
             "/api/warmup/answer": warmup_answer,
             "/api/book/answer": book_answer,
-            "/api/book/clear": book_clear,
             "/api/import": import_file,
             "/api/undo": undo,
             "/api/assistant": assistant_send,
@@ -872,6 +847,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, action())
         except ApiError as error:
             self._json(error.status, {"error": str(error)})
+        except LlmError as error:
+            # Already in plain words and free of paths: the model was busy, out
+            # of its limit, or the key is wrong. Say that, not "something went wrong".
+            # 502, not 503: the page reads 503 as "the app itself is offline".
+            self._json(502, {"error": str(error)})
         except ValueError as error:
             self._json(400, {"error": str(error)})
         except Exception:

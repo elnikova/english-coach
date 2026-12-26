@@ -14,7 +14,7 @@ import threading
 import time
 
 from . import db
-from .llm import LlmError
+from .llm import LlmError, QuotaError
 from .tutor import build_card
 
 PAUSE = 12            # seconds between requests: the free tier allows about ten a minute
@@ -87,8 +87,7 @@ class Filler:
                 except LlmError as error:
                     if halt.is_set():
                         break
-                    text = str(error).lower()
-                    if "limit" in text or "quota" in text:
+                    if isinstance(error, QuotaError):
                         quota_hits += 1
                         if quota_hits >= QUOTA_GIVE_UP:
                             self.message = ("The free daily limit is used up."

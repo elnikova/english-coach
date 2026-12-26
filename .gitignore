@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 .idea/
 data/
+seed_data.json

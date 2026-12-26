@@ -913,15 +913,15 @@ def keep_backing_up():
 
 def main():
     db.init()
-    seeded = book.seed()
-    if seeded:
-        print(f"Loaded {seeded} exercises from the book.")
+    print(f"Database: {db.DB}")
+    if not db.query("SELECT 1 FROM seed_applied LIMIT 1"):
+        print("The learning material is not loaded into it yet. To load it: python seed.py")
     swept = db.sweep_orphans()
     if swept:
         print(f"Tidied up {swept} collection entries that pointed at nothing.")
     copy = db.backup()
     if copy:
-        print(f"Backup of today: {copy.relative_to(Path(__file__).parent)}")
+        print(f"Backup of today: {copy}")
     threading.Thread(target=keep_backing_up, daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     url = f"http://127.0.0.1:{PORT}"

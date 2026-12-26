@@ -9,6 +9,8 @@ import http.client
 import json
 import os
 import shutil
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,12 +25,10 @@ SANDBOX = Path(tempfile.mkdtemp(prefix="coach-tests-"))
 # Swap the data folder before the database is touched, so the tests never see
 # the real words and cannot damage them.
 sys.path.insert(0, str(ROOT))
+import seed  # noqa: E402
 from coach import db  # noqa: E402
 
-db.DATA = SANDBOX
-db.DB = SANDBOX / "coach.db"
-db.UPLOADS = SANDBOX / "uploads"
-db.BACKUPS = SANDBOX / "backups"
+db.use(SANDBOX / "coach.db")
 
 passed, failed = 0, 0
 
@@ -51,6 +51,399 @@ def card(term: str, **extra) -> dict:
             "family": [], "synonyms": []}
     item.update(extra)
     return item
+
+
+# ---------- Learning material ----------
+
+def material() -> dict:
+    """A small seed_data.json of our own. The real one is not in git, so the
+    tests must not need it."""
+    lesson = {"title": "Phrases", "level": "B1", "items": []}
+    choose = [{"key": f"x1-choose-{n}", "unit": 1, "kind": "choose", "prompt": f"Question {n}",
+               "options": ["yes", "no"], "answer": "yes"} for n in range(1, 26)]
+    puzzle = [{"key": f"x2-puzzle-{n}", "unit": 2, "kind": "puzzle",
+               "prompt": f"It is **very big** number {n}.", "answer": "huge"} for n in (1, 2, 3)]
+    pairs = [("make", "money", "заробляти"), ("do", "the dishes", "мити посуд"),
+             ("make", "the bed", "застелити ліжко"), ("do", "your best", "старатися"),
+             ("make", "a mess", "насмітити")]
+    domake = [{"key": f"x0-domake-{phrase}", "unit": 0, "kind": "domake", "prompt": f"____ {phrase}",
+               "options": ["do", "make"], "answer": verb, "note": uk} for verb, phrase, uk in pairs]
+    return {
+        "categories": [{"key": "other", "name": "Other"}, {"key": "garden", "name": "Garden"}],
+        "collections": [{"key": "trees", "name": "Trees"}],
+        "lessons": [{"key": "phrases", "title": "Phrases", "lesson": lesson}],
+        "words": [
+            {"key": "seedling", "term": "a seedling", "translation": "саджанець",
+             "category": "garden", "lesson": "phrases",
+             "examples": [{"en": "The seedling grew.", "uk": "Саджанець виріс."}]},
+            {"key": "orchard", "term": "orchard", "translation": "сад", "category": "garden"}],
+        "word_collections": [
+            {"key": "seedling|trees", "word": "seedling", "collection": "trees"},
+            {"key": "orchard|trees", "word": "orchard", "collection": "trees"}],
+        "book_words": [{"key": "appletree", "term": "appletree", "unit": 1},
+                       {"key": "appleseed", "term": "appleseed", "unit": 2}],
+        "exercises": choose + puzzle + domake + [
+            {"key": "x1-pick2-1", "unit": 1, "kind": "pick2", "prompt": "Which two are opposites?",
+             "options": ["hot", "cold", "red", "tall"], "answer": ["hot", "cold"]}],
+        "verb_groups": [{"key": "same", "title": "Nothing changes", "note": "Не змінюється"},
+                        {"key": "ends", "title": "All different"}],
+        "verbs": [
+            {"key": "broadcast", "group": "same", "base": "broadcast", "past": "broadcast",
+             "participle": "broadcast", "translation": "транслювати"},
+            {"key": "hang", "group": "ends", "base": "hang", "past": "hung",
+             "participle": "hung", "translation": "вішати", "note": "hanged: про страту"},
+            {"key": "forgive", "group": "ends", "base": "forgive", "past": "forgave",
+             "participle": "forgiven", "translation": "пробачати"}],
+        "tip_topics": [{"key": "sample", "title": "Sample"}, {"key": "later", "title": "Later"}],
+        "tips": [{"key": "a-tip", "topic": "sample", "title": "A tip", "text": "Why.",
+                  "examples": [{"right": "right", "note": "note", "wrong": "wrong"}]}],
+    }
+
+
+def grow(data: dict, path: Path) -> tuple:
+    """Write the data to a file and seed the database at this path from it."""
+    file = SANDBOX / "material.json"
+    file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return seed.seed(seed.load(file), path)
+
+
+def total(report: dict, outcome: str) -> int:
+    return sum(len(done[outcome]) for done in report.values())
+
+
+def contents() -> dict:
+    """Everything in the database the app is using, table by table."""
+    tables = [row["name"] for row in db.query(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")]
+    return {table: db.query(f"SELECT * FROM {table} ORDER BY rowid") for table in tables}
+
+
+def record(data: dict, section: str, key: str) -> dict:
+    return next(item for item in data[section] if item["key"] == key)
+
+
+def seeding(test):
+    """Give the test a folder of its own, then put the tests' database back."""
+    def run():
+        folder = Path(tempfile.mkdtemp(dir=SANDBOX))
+        try:
+            test(folder)
+        finally:
+            db.use(SANDBOX / "coach.db")
+    return run
+
+
+@seeding
+def test_seed_empty(folder):
+    print("\nSeed: an empty database, and running it again")
+    from coach import book, irregular, tips
+    data, path = material(), folder / "new" / "coach.db"
+    report, copy = grow(data, path)
+    check("the database is created, folder and all", path.exists())
+    check("there was nothing to copy", copy is None)
+    word = db.find_word("seedling")
+    check("a word arrives whole", word["translation"] == "саджанець" and word["category"] == "Garden"
+          and word["examples"][0]["uk"] == "Саджанець виріс.", str(word))
+    check("it is due and not learned, like any new card",
+          word["learned"] == 0 and word["reps"] == 0 and word["due"])
+    lesson = db.get_material(word["material_id"])
+    check("it points at its lesson", lesson and lesson["title"] == "Phrases")
+    trees = db.list_collections()
+    check("the collection holds its words", trees[0]["name"] == "Trees" and trees[0]["words"] == 2)
+    check("the app's own categories are not doubled",
+          len([n for n in db.category_names() if n.lower() == "other"]) == 1)
+    check("the verbs are read from the database",
+          [v["base"] for g in irregular.listing()["groups"] for v in g["verbs"]]
+          == ["broadcast", "hang", "forgive"])
+    check("a topic with no tips yet is not drawn",
+          [g["key"] for g in tips.listing()["groups"]] == ["sample"])
+    names = {item["id"] for kind in book.STORED for item in book._all(kind)}
+    check("every exercise is there, under the name its answer is kept by",
+          names == {item["key"] for item in data["exercises"]})
+
+    before = contents()
+    report, copy = grow(data, path)
+    check("a second run adds and updates nothing",
+          total(report, "added") == total(report, "updated") == 0, seed.summary(report))
+    check("and leaves every row as it was", contents() == before)
+    check("and keeps no copy, as nothing was written",
+          copy is None and not list((path.parent / "backups").glob("*.db")))
+
+    data["words"].append({"key": "hedge", "term": "hedge", "translation": "живопліт"})
+    data["tips"].append({"key": "b-tip", "topic": "later", "title": "Another"})
+    report, copy = grow(data, path)
+    check("new records are added, and nothing else", total(report, "added") == 2, seed.summary(report))
+    check("a copy is made before writing", copy and copy.exists())
+    with sqlite3.connect(copy) as old:
+        check("and it holds the database as it was",
+              old.execute("SELECT COUNT(*) FROM words").fetchone()[0] == 2)
+    old.close()
+
+
+@seeding
+def test_seed_deleted(folder):
+    print("\nSeed: what was deleted stays deleted")
+    data, path = material(), folder / "coach.db"
+    grow(data, path)
+    token = db.delete_word(db.find_word("orchard")["id"])
+    db.delete_material(db.list_materials()[0]["id"])
+    seedling = db.find_word("seedling")["id"]
+    db.set_word_collection(seedling, db.list_collections()[0]["id"], False)
+    for table, key in (("irregular_verbs", "hang"), ("tips", "a-tip")):
+        db.execute(f"DELETE FROM {table} WHERE key = ?", (key,))
+    db.execute("DELETE FROM book_exercises WHERE item = 'x0-domake-a mess'")
+    before = contents()
+    report, _ = grow(data, path)
+    check("nothing deleted comes back", total(report, "added") == 0 and contents() == before,
+          seed.summary(report))
+    record(data, "words", "orchard")["translation"] = "плодовий сад"
+    record(data, "verbs", "hang")["note"] = "інша примітка"
+    grow(data, path)
+    check("not even when the record changes in the file", contents() == before)
+    db.restore(token)
+    report, _ = grow(data, path)
+    check("a word she brought back herself follows the file again",
+          db.find_word("orchard")["translation"] == "плодовий сад", seed.summary(report))
+
+    garden = next(c for c in db.list_categories() if c["name"] == "Garden")
+    db.delete_category(garden["id"])
+    data["words"].append({"key": "shrub", "term": "shrub", "category": "garden"})
+    grow(data, path)
+    check("a new word of a deleted category goes to the fallback one",
+          db.find_word("shrub")["category"] == "Other")
+    record(data, "words", "shrub")["translation"] = "кущ"
+    grow(data, path)
+    check("and that is not taken for an edit of hers", db.find_word("shrub")["translation"] == "кущ")
+
+
+@seeding
+def test_seed_edited(folder):
+    print("\nSeed: what was edited is left alone")
+    from coach import book
+    data, path = material(), folder / "coach.db"
+    grow(data, path)
+    orchard = db.find_word("orchard")["id"]
+    db.execute("UPDATE words SET translation = 'мій переклад' WHERE id = ?", (orchard,))
+    seedling = db.find_word("seedling")["id"]
+    db.set_favorite(seedling, True)
+    db.postpone_word(seedling)
+    db.execute("UPDATE words SET note = 'моя нотатка' WHERE id = ?", (seedling,))
+    book.save_answer(0, "domake", "x0-domake-money", "make", "right")
+
+    record(data, "words", "orchard")["translation"] = "плодовий сад"
+    record(data, "words", "seedling")["translation"] = "молода рослина"
+    record(data, "exercises", "x0-domake-money").update(note="заробити гроші", prompt="____ some money")
+    record(data, "categories", "garden")["name"] = "In the garden"
+    report, _ = grow(data, path)
+    check("her translation is kept", db.get_word(orchard)["translation"] == "мій переклад")
+    check("and the run says so", report["words"]["kept"] == ["orchard"], seed.summary(report))
+    word = db.get_word(seedling)
+    check("reviewing a card is not editing it: it is updated", word["translation"] == "молода рослина")
+    check("without touching her marks", word["favorite"] == 1 and word["reps"] == 1
+          and word["note"] == "моя нотатка", str(word))
+    money = next(i for i in book._all("domake") if i["id"] == "x0-domake-money")
+    check("a reworded exercise keeps its answer",
+          money["note"] == "заробити гроші" and money["given"], str(money))
+    check("a renamed category takes its cards along",
+          word["category"] == "In the garden" and "Garden" not in db.category_names())
+    check("the report lists what was updated", total(report, "updated") == 3, seed.summary(report))
+    before = contents()
+    grow(data, path)
+    check("after that there is nothing left to do", contents() == before)
+
+    db.rename_word(orchard, "fruit garden")
+    db.add_word(card("sapling"))
+    record(data, "words", "seedling")["term"] = "sapling"
+    report, _ = grow(data, path)
+    check("a new name that is already another card's changes neither",
+          db.get_word(seedling)["term"] == "a seedling" and report["words"]["kept"], seed.summary(report))
+
+
+@seeding
+def test_seed_old_name(folder):
+    print("\nSeed: a new record under a name another one has given up")
+    for order in ("after", "before"):
+        data, path = material(), folder / order / "coach.db"
+        grow(data, path)
+        ids = {"word": db.find_word("orchard")["id"], "lesson": db.list_materials()[0]["id"]}
+        fresh = {"words": {"key": "orchard-2", "term": "orchard", "category": "garden-2"},
+                 "collections": {"key": "trees-2", "name": "Trees"},
+                 "categories": {"key": "garden-2", "name": "Garden"},
+                 "lessons": {"key": "phrases-2", "title": "Phrases", "lesson": {"items": []}}}
+        record(data, "words", "orchard")["term"] = "fruit garden"
+        record(data, "collections", "trees")["name"] = "All trees"
+        record(data, "categories", "garden")["name"] = "In the garden"
+        record(data, "lessons", "phrases")["title"] = "Old phrases"
+        for section, item in fresh.items():
+            data[section].insert(len(data[section]) if order == "after" else 0, item)
+        data["word_collections"].append(
+            {"key": "orchard-2|trees-2", "word": "orchard-2", "collection": "trees-2"})
+        report, _ = grow(data, path)
+        new = db.find_word("orchard")
+        check(f"{order} the old one: both words are there",
+              new and new["id"] != ids["word"]
+              and db.get_word(ids["word"])["term"] == "fruit garden", seed.summary(report))
+        check(f"{order}: each in its own category", new and new["category"] == "Garden"
+              and db.get_word(ids["word"])["category"] == "In the garden")
+        check(f"{order}: the collections hold their own words",
+              {c["name"]: c["words"] for c in db.list_collections()} == {"All trees": 2, "Trees": 1},
+              str(db.list_collections()))
+        check(f"{order}: both lessons are there",
+              sorted(m["title"] for m in db.list_materials()) == ["Old phrases", "Phrases"]
+              and db.get_material(ids["lesson"])["title"] == "Old phrases")
+        before = contents()
+        report, _ = grow(data, path)
+        check(f"{order}: and the next run has nothing to do", contents() == before, seed.summary(report))
+
+    # The old record could not be renamed, so its name is not free after all
+    data, path = material(), folder / "taken" / "coach.db"
+    grow(data, path)
+    blocker = db.add_word(card("fruit garden"))
+    record(data, "words", "orchard")["term"] = "fruit garden"
+    data["words"].append({"key": "orchard-2", "term": "orchard"})
+    report, _ = grow(data, path)
+    check("a name still in use is reported, not passed off as applied",
+          report["words"]["clash"] == ["orchard"] and "orchard" in seed.summary(report)
+          and not db.query("SELECT 1 FROM seed_applied WHERE key = 'orchard-2'"), seed.summary(report))
+    db.delete_word(blocker)
+    grow(data, path)
+    check("and the record is added once the name is free",
+          db.find_word("orchard") and db.find_word("fruit garden"))
+
+
+@seeding
+def test_seed_existing(folder):
+    print("\nSeed: a database made before seed.py")
+    from coach import book
+    data, path = material(), folder / "coach.db"
+    # What an old database looks like: rows of its own, exercises with no name,
+    # none of the new tables, and answers already given
+    db.use(path)
+    db.init()
+    db.add_word(card("filler"))
+    same = db.add_word({"term": "orchard", "translation_uk": "сад", "category": "Garden"})
+    hers = db.add_word(card("the seedling", translation_uk="моє"))
+    db.set_learned(same, True)
+    db.log_activity("learned", same)
+    lesson = db.add_material("phrases", "text", "мій текст", "", {"title": "Mine"})
+    db.set_material_notes(lesson, "мої нотатки")
+    db.execute("DROP INDEX book_exercises_item")
+    db.execute("ALTER TABLE book_exercises DROP COLUMN item")
+    for place, (prompt, answer) in enumerate((("____ the bed", "make"), ("____ money", "make")), 1):
+        db.execute("INSERT INTO book_exercises (unit, kind, position, prompt, options, answer)"
+                   " VALUES (0, 'domake', ?, ?, '[\"do\", \"make\"]', ?)", (place, prompt, answer))
+    db.execute("INSERT INTO book_exercises (unit, kind, position, prompt, options, answer)"
+               " VALUES (1, 'choose', 2, 'Question 2', '[\"yes\", \"no\"]', 'yes')")
+    for item, unit, kind in (("x0-domake-money", 0, "domake"), ("x1-choose-2", 1, "choose"),
+                             (f"g{same}", 1, "gap")):
+        db.execute("INSERT INTO book_answers (item, unit, kind, typed, state) VALUES (?,?,?,'x','right')",
+                   (item, unit, kind))
+    for table in ("book_words", "verb_groups", "irregular_verbs", "tip_topics", "tips", "seed_applied"):
+        db.execute(f"DROP TABLE {table}")
+    before = contents()
+
+    report, copy = grow(data, path)
+    after = contents()
+    check("a copy is made first", copy and copy.exists())
+    lost = [(table, row) for table, rows in before.items() for row in rows
+            if not any(row.items() <= new.items() for new in after[table])]
+    check("no row is lost or changed", not lost, str(lost[:2]))
+    check("a word already there is not doubled, whatever its article",
+          len([w for w in after["words"] if w["term_key"] in ("orchard", "seedling")]) == 2)
+    check("nor is a lesson of the same title", len(after["materials"]) == 1)
+    check("nor an exercise", len(after["book_exercises"]) == len(data["exercises"]))
+    answered = {i["id"] for kind in ("domake", "choose") for i in book._all(kind) if i["given"]}
+    check("the answers stay with their exercises",
+          answered == {"x0-domake-money", "x1-choose-2"}, str(answered))
+    check("what was here is reported as taken over", total(report, "present") >= 5, seed.summary(report))
+    check("the second run finds nothing to do", grow(data, path)[1] is None and contents() == after)
+
+    record(data, "words", "orchard")["translation"] = "плодовий сад"
+    record(data, "words", "seedling")["translation"] = "молода рослина"
+    grow(data, path)
+    check("a row that matched the file is updated by it later",
+          db.get_word(same)["translation"] == "плодовий сад" and db.get_word(same)["learned"] == 1)
+    check("one that differed was hers from the start", db.get_word(hers)["translation"] == "моє")
+
+
+@seeding
+def test_seed_refusals(folder):
+    print("\nSeed: when something is wrong")
+    path = folder / "coach.db"
+
+    def refusal(change) -> str:
+        data = material()
+        change(data)
+        try:
+            grow(data, path)
+        except seed.SeedError as error:
+            return str(error)
+        return ""
+
+    for name, change, word in (
+            ("a key used twice", lambda d: d["words"].append(dict(d["words"][0])), "twice"),
+            ("a record with no key", lambda d: d["tips"][0].pop("key"), "no key"),
+            ("two keys for one word", lambda d: d["words"].append(
+                {"key": "other", "term": "the orchard"}), "same"),
+            ("a link to nowhere", lambda d: d["words"][0].update(category="nope"), "nope"),
+            ("a misspelt field", lambda d: d["words"][0].update(translaton="x"), "translaton"),
+            ("a misspelt section", lambda d: d.update(wrods=[]), "wrods"),
+            ("a text where a list belongs", lambda d: d["words"][0].update(examples="x"), "a list"),
+            ("an answer not among the options", lambda d: d["exercises"][0].update(answer="maybe"),
+             "maybe")):
+        message = refusal(change)
+        check(f"{name} is refused, by name", word in message, message or "it was accepted")
+    check("and the database is not even created", not path.exists())
+
+    grow(material(), path)
+    before = contents()
+    data = material()
+    data["words"].append({"key": "hedge", "term": "hedge"})
+    real = seed._apply_links
+    try:
+        seed._apply_links = lambda *_: 1 / 0
+        grow(data, path)
+    except ZeroDivisionError:
+        pass
+    finally:
+        seed._apply_links = real
+    check("a failure halfway leaves nothing half done", contents() == before)
+
+    other = folder / "other.db"
+    with sqlite3.connect(other) as conn:
+        conn.execute("CREATE TABLE invoices (id)")
+    conn.close()
+    try:
+        grow(material(), other)
+        refused = False
+    except seed.SeedError:
+        refused = True
+    check("a database of something else is left alone", refused)
+
+    def run(*arguments, **variables):
+        return subprocess.run([sys.executable, str(ROOT / "seed.py"), *map(str, arguments)],
+                              capture_output=True, text=True, encoding="utf-8", cwd=folder,
+                              env={**os.environ, "PYTHONIOENCODING": "utf-8", **variables})
+
+    missing = run("--data", folder / "seed_data.json", "--db", folder / "never.db")
+    check("with no data file it says what is missing",
+          missing.returncode == 1 and "There is no seed_data.json" in missing.stdout
+          and "Traceback" not in missing.stderr, missing.stdout + missing.stderr)
+    check("and does not make a database", not (folder / "never.db").exists())
+    file = SANDBOX / "material.json"
+    done = run("--data", file, COACH_DB=str(folder / "by-variable.db"))
+    check("COACH_DB says which database",
+          done.returncode == 0 and (folder / "by-variable.db").exists(), done.stdout + done.stderr)
+    check("what was added is printed", "Added: " in done.stdout and "orchard" in done.stdout, done.stdout)
+    run("--data", file, "--db", folder / "by-option.db", COACH_DB=str(folder / "not-this.db"))
+    check("--db goes before it",
+          (folder / "by-option.db").exists() and not (folder / "not-this.db").exists())
+    app = subprocess.run([sys.executable, "-c", "from coach import db; print(db.DB)"],
+                         capture_output=True, text=True, encoding="utf-8", cwd=ROOT,
+                         env={**os.environ, "PYTHONIOENCODING": "utf-8",
+                              "COACH_DB": str(folder / "by-variable.db")})
+    check("the app reads the same variable",
+          Path(app.stdout.strip()) == (folder / "by-variable.db").resolve(), app.stdout + app.stderr)
 
 
 # ---------- Database ----------
@@ -684,44 +1077,19 @@ def test_alphabet_ignores_articles():
 def test_irregular_verbs():
     print("\nIrregular verbs")
     from coach import irregular
-    verbs = irregular.all_verbs()
-    check("there is a useful number of them", len(verbs) > 100, str(len(verbs)))
-    check("every verb has all five fields", all(len(v) == 5 for v in verbs))
-    check("nothing is left blank",
-          all(v[0] and v[1] and v[2] and v[3] for v in verbs),
-          str([v[0] for v in verbs if not (v[1] and v[2] and v[3])]))
-    bases = [v[0] for v in verbs]
-    check("no verb appears twice",
-          len(bases) == len(set(bases)),
-          str([b for b in bases if bases.count(b) > 1]))
-    groups = {key for key, _, _, _ in irregular.GROUPS}
-    check("the groups are the five patterns", len(groups) == 5, str(groups))
-    for _, title, note, rows in irregular.GROUPS:
-        check(f"“{title}” explains itself and is not empty", bool(note) and bool(rows))
-    # the pattern each group promises
-    same = dict((v[0], v) for _, _, _, rows in irregular.GROUPS[:1] for v in rows)
-    check("Nothing changes really does not change",
-          all(v[0] == v[1] == v[2] for v in same.values()),
-          str([k for k, v in same.items() if not v[0] == v[1] == v[2]]))
-    past_same = irregular.GROUPS[1][3]
-    # get is got — got in Britain and got — gotten in America: the card carries
-    # both, so compare the first form the way the practice check does
-    main = lambda form: form.split("/")[0].strip()
-    check("the second group has past and participle alike",
-          all(main(v[1]) == main(v[2]) for v in past_same),
-          str([v[0] for v in past_same if main(v[1]) != main(v[2])]))
-    base_same = irregular.GROUPS[2][3]
-    check("the third group comes back to the base",
-          all(v[0] == v[2] for v in base_same))
-
+    grow(material(), db.DB)
     db.add_word(card("forgive", translation_uk="пробачати"))
     listing = irregular.listing()
-    check("the listing counts every verb",
-          listing["total"] == len(verbs), str(listing["total"]))
+    check("the groups come in the order of the file",
+          [(g["key"], g["title"], g["note_uk"]) for g in listing["groups"]]
+          == [("same", "Nothing changes", "Не змінюється"), ("ends", "All different", "")])
+    check("the listing counts every verb", listing["total"] == 3, str(listing["total"]))
+    check("a verb carries all its fields", listing["groups"][1]["verbs"][0]
+          == {"base": "hang", "past": "hung", "participle": "hung", "uk": "вішати",
+              "note": "hanged: про страту", "known": False}, str(listing["groups"][1]["verbs"][0]))
     found = [v for g in listing["groups"] for v in g["verbs"] if v["base"] == "forgive"]
     check("a verb already in the vocabulary is marked", found and found[0]["known"], str(found))
-    not_mine = [v for g in listing["groups"] for v in g["verbs"] if v["base"] == "broadcast"]
-    check("one that is not is left unmarked", not_mine and not not_mine[0]["known"])
+    check("and counted", listing["known"] == 1, str(listing["known"]))
     row = db.find_word("forgive")
     if row:
         db.delete_word(row["id"])
@@ -732,21 +1100,10 @@ def test_tips():
     import web
     from coach import tips
     listing = tips.listing()
-    groups = listing["groups"]
-    every = [tip for g in groups for tip in g["tips"]]
-    check("every topic has a title and tips", all(g["title"] and g["tips"] for g in groups))
-    check("no topic key appears twice", len({g["key"] for g in groups}) == len(groups))
-    check("every tip has a title", all(t["title"] for t in every))
-
-    saved = tips.GROUPS
-    try:
-        tips.GROUPS = [("sample", "Sample", "", [("A tip", "Why.", [("right", "note", "wrong")])])]
-        check("a tip reaches the page in the shape it draws", tips.listing() == {"groups": [
-            {"key": "sample", "title": "Sample", "note_uk": "", "tips": [
-                {"title": "A tip", "text": "Why.",
-                 "examples": [{"right": "right", "note": "note", "wrong": "wrong"}]}]}]})
-    finally:
-        tips.GROUPS = saved
+    check("a tip reaches the page in the shape it draws", listing == {"groups": [
+        {"key": "sample", "title": "Sample", "note_uk": "", "tips": [
+            {"title": "A tip", "text": "Why.",
+             "examples": [{"right": "right", "note": "note", "wrong": "wrong"}]}]}]}, str(listing))
 
     server = web.ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -758,49 +1115,6 @@ def test_tips():
         server.server_close()
     worker = (ROOT / "web" / "sw.js").read_text(encoding="utf-8")
     check("they are kept for offline use", "'/api/tips'" in worker)
-
-
-def test_domake_edits():
-    """The pairs are a list we go on editing: an edit has to arrive, and must
-    not move anybody's answer."""
-    from coach import book, collocations
-    ids = lambda: {i["prompt"]: i["id"] for i in book.sheet("domake", size=1000)["items"]}
-    before = ids()
-    check("every pair keeps its answer under a name of its own",
-          len(set(before.values())) == len(collocations.DO_MAKE))
-    check("no name is long enough to be cut", all(len(i) <= 40 for i in before.values()),
-          str([i for i in before.values() if len(i) > 40]))
-    check("nothing is written when nothing changed", book.seed() == 0)
-
-    saved = list(collocations.DO_MAKE)
-    book.save_answer(book.NO_UNIT, "domake", before["____ money"], "make", "right")
-    try:
-        verb, phrase, _ = saved[0]
-        collocations.DO_MAKE[0] = (verb, phrase, "інший переклад")
-        check("a corrected translation is loaded, though the count is the same", book.seed() > 0)
-        notes = {i["prompt"]: i["note"] for i in book.sheet("domake", size=1000)["items"]}
-        check("and it is the one shown", notes["____ " + phrase] == "інший переклад")
-
-        collocations.DO_MAKE.insert(0, ("do", "a test run", "зробити пробний запуск"))
-        book.seed()
-        after = ids()
-        check("a pair put in front moves no other pair's name",
-              all(after[prompt] == name for prompt, name in before.items()))
-        given = {i["prompt"] for i in book._all("domake") if i["given"]}
-        check("the answer stays with its own phrase", given == {"____ money"}, str(given))
-
-        # a database made before the note column, with an answer already in it
-        db.execute("ALTER TABLE book_exercises DROP COLUMN note")
-        db.init()
-        book.seed()
-        given = {i["prompt"] for i in book._all("domake") if i["given"]}
-        check("an older database gets the notes and keeps its answers",
-              given == {"____ money"} and all(i["note"] for i in book._all("domake")), str(given))
-    finally:
-        collocations.DO_MAKE[:] = saved
-        db.init()
-        book.seed()
-        db.execute("DELETE FROM book_answers WHERE kind = 'domake'")
 
 
 def test_domake_api():
@@ -833,82 +1147,40 @@ def test_domake_api():
 def test_book_exercises():
     print("\nBook exercises")
     from coach import book
-    check("thirty units", len(book.UNITS) == 30, str(len(book.UNITS)))
-    check("six hundred words, less the ones the scan lost",
-          560 < len(book.TERMS) < 600, str(len(book.TERMS)))
-    numbers = [unit for unit, _ in book.UNITS]
-    check("the units are numbered 1 to 30", numbers == list(range(1, 31)))
-    every = [term for _, terms in book.UNITS for term in terms]
-    check("no word is in two units", len(every) == len(set(every)),
-          str([t for t in every if every.count(t) > 1]))
+    check("a word of the book knows its unit",
+          book._terms() == {"appletree": 1, "appleseed": 2}, str(book._terms()))
 
+    verbs = {"hang": ("hung", "hung")}
     # the gap: the word is cut out of its own sentence
     check("a plain word is cut out",
-          book._blank("They arrived by the early train.", "arrive")
+          book._blank("They arrived by the early train.", "arrive", verbs)
           == "They ____ by the early train.")
     check("an irregular past is recognised too",
-          book._blank("My mother hung it on the wall.", "hang")
+          book._blank("My mother hung it on the wall.", "hang", verbs)
           == "My mother ____ it on the wall.")
     check("a doubled consonant is recognised",
-          book._blank("He dropped the glass.", "drop") == "He ____ the glass.")
+          book._blank("He dropped the glass.", "drop", verbs) == "He ____ the glass.")
     check("a sentence without the word yields no exercise",
-          book._blank("The weather is fine.", "arrive") is None)
+          book._blank("The weather is fine.", "arrive", verbs) is None)
     check("only the first mention goes, so the sentence stays readable",
-          book._blank("A duck is a duck.", "duck") == "A ____ is a duck.")
+          book._blank("A duck is a duck.", "duck", verbs) == "A ____ is a duck.")
 
     # the clue: the definition must not contain the answer
     check("the word is hidden in its own definition",
-          book._mask("August comes right after July.", "August")
+          book._mask("August comes right after July.", "August", verbs)
           == "____ comes right after July.")
     check("every mention is hidden",
-          book._mask("To arrive is to arrive somewhere.", "arrive")
+          book._mask("To arrive is to arrive somewhere.", "arrive", verbs)
           == "To ____ is to ____ somewhere.")
     check("a word that merely starts the same is left alone",
-          book._mask("A lover of art.", "love") == "A lover of art.",
-          book._mask("A lover of art.", "love"))
+          book._mask("A lover of art.", "love", verbs) == "A lover of art.",
+          book._mask("A lover of art.", "love", verbs))
 
     # the book's own exercises, which no card can produce
-    book.seed()
-    stored = db.query("SELECT kind, COUNT(*) n FROM book_exercises GROUP BY kind")
-    kinds = {row["kind"]: row["n"] for row in stored}
-    check("the book's own exercises are in the database", sum(kinds.values()) > 150,
-          str(kinds))
     check("every written-down kind is there",
-          set(kinds) == {"choose", "pick2", "puzzle", "domake"}, str(set(kinds)))
-    bad = []
-    for row in db.query("SELECT unit, kind, prompt, options, answer FROM book_exercises"):
-        options = json.loads(row["options"] or "[]")
-        if row["kind"] == "choose" and row["answer"] not in options:
-            bad.append((row["unit"], row["prompt"]))
-        if row["kind"] == "pick2":
-            pair = json.loads(row["answer"])
-            if len(pair) != 2 or any(word not in options for word in pair):
-                bad.append((row["unit"], str(options)))
-        if row["kind"] == "puzzle" and "**" not in row["prompt"]:
-            bad.append((row["unit"], row["prompt"]))
-        if row["kind"] == "domake" and row["answer"] not in options:
-            bad.append((row["unit"], row["prompt"]))
-    check("every answer is one of its own options, every clue is marked",
-          not bad, str(bad[:3]))
-    units = {row["unit"] for row in db.query("SELECT DISTINCT unit FROM book_exercises")}
-    check("the exercises belong to real units, or to none",
-          units <= set(book.BY_UNIT) | {book.NO_UNIT}, str(units))
+          all(book._all(kind) for kind in book.STORED))
 
     # do or make: the pairs that have to be learnt rather than worked out
-    from coach import collocations
-    pairs = collocations.DO_MAKE
-    check("there are pairs to practise", len(pairs) > 40, str(len(pairs)))
-    check("both verbs are well represented",
-          min(sum(1 for v, _, _ in pairs if v == verb) for verb in ("do", "make")) > 15)
-    check("every pair names do or make",
-          all(verb in ("do", "make") for verb, _, _ in pairs))
-    phrases = [phrase for _, phrase, _ in pairs]
-    check("no phrase is in twice", len(phrases) == len(set(phrases)),
-          str([p for p in phrases if phrases.count(p) > 1][:3]))
-    check("every pair is translated", all(uk.strip() for _, _, uk in pairs))
-    check("no phrase carries the verb already",
-          not [p for p in phrases if p.split()[0] in ("do", "make")])
-
     drill = book.sheet("domake", size=5)
     check("the sheet draws from the pairs", len(drill["items"]) == 5)
     first = drill["items"][0]
@@ -930,17 +1202,12 @@ def test_book_exercises():
     except KeyError:
         failed = True
     check("an exercise from the book cannot go without its unit", failed)
-    test_domake_edits()
     test_domake_api()
 
     first = card("appletree", translation_uk="яблуня", definition_en="An appletree grows apples.",
                  examples=[{"en": "The appletree is tall.", "uk": "Яблуня висока."}])
     db.add_word(first)
-    saved = book.UNITS[0]
     try:
-        book.UNITS[0] = (1, ["appletree"])
-        book.BY_UNIT[1] = ["appletree"]
-        book.TERMS["appletree"] = 1
         db.execute("DELETE FROM book_answers")
         mine = lambda sheet: [i for i in sheet["items"] if i["answer"] == "appletree"]
         gap = book.sheet("gap", size=1000)
@@ -1001,9 +1268,6 @@ def test_book_exercises():
             failed = True
         check("an unknown unit is refused", failed)
     finally:
-        book.UNITS[0] = saved
-        book.BY_UNIT[1] = saved[1]
-        book.TERMS.pop("appletree", None)
         db.execute("DELETE FROM book_answers")
         row = db.find_word("appletree")
         if row:
@@ -1011,50 +1275,13 @@ def test_book_exercises():
 
     # the words she keeps under a longer name are still found
     db.add_word(card("the appleseed", translation_uk="яблучне зерня"))
-    saved = book.UNITS[0]
     try:
-        book.UNITS[0] = (1, ["appleseed"])
-        book.BY_UNIT[1] = ["appleseed"]
-        book.TERMS["appleseed"] = 1
         check("a card kept under an article is found by its key",
-              "appleseed" in book._cards())
+              "appleseed" in book._cards(book._terms()))
     finally:
-        book.UNITS[0] = saved
-        book.BY_UNIT[1] = saved[1]
-        book.TERMS.pop("appleseed", None)
         row = db.find_word("the appleseed")
         if row:
             db.delete_word(row["id"])
-
-
-def test_book_translations():
-    """Runs against whichever database is in use. On a fresh one the book is not
-    there and there is nothing to check; on hers it must be complete."""
-    print("\nBook examples")
-    from coach import book
-    cards = book._cards()
-    # A test database holds a handful of made-up words, a few of which may share
-    # a name with the book's. The book is either imported or it is not.
-    if len(cards) < len(book.TERMS) // 2:
-        check("this database does not hold the book, so there is nothing to check", True)
-        return
-    check("every book word has a card", len(cards) == len(book.TERMS),
-          f"{len(cards)} of {len(book.TERMS)}")
-    no_translation, no_example, no_sound = [], [], []
-    for term, card_row in cards.items():
-        examples = json.loads(card_row["examples"] or "[]")
-        english = [e for e in examples if (e.get("en") or "").strip()]
-        if not english:
-            no_example.append(term)
-        for e in english:
-            if not (e.get("uk") or "").strip():
-                no_translation.append(term)
-        if not (card_row["transcription"] or "").strip():
-            no_sound.append(term)
-    check("every book word has an example", not no_example, str(no_example[:5]))
-    check("every book example is translated", not no_translation,
-          str(no_translation[:5]))
-    check("every book word has a transcription", not no_sound, str(no_sound[:5]))
 
 
 def test_statistics_page():
@@ -1838,6 +2065,12 @@ def test_other_sites():
 def main():
     print(f"Temporary database: {SANDBOX}")
     try:
+        test_seed_empty()
+        test_seed_deleted()
+        test_seed_edited()
+        test_seed_old_name()
+        test_seed_existing()
+        test_seed_refusals()
         test_db()
         test_review()
         test_progress()
@@ -1860,7 +2093,6 @@ def main():
         test_irregular_verbs()
         test_tips()
         test_book_exercises()
-        test_book_translations()
         test_statistics_page()
         test_auth()
         test_other_sites()

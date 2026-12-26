@@ -1961,6 +1961,11 @@ function ivRow(verb) {
 }
 
 function ivDraw() {
+  document.querySelector('#verbs .iv-tools').hidden = !ivData.groups.length;
+  if (!ivData.groups.length) {
+    return $('iv-list').replaceChildren(h('div', {class: 'empty'},
+      'No verbs here yet. Run “python seed.py” on the computer to load them.'));
+  }
   const query = $('iv-search').value.trim().toLowerCase();
   const counts = {};
   let all = 0;
@@ -2199,12 +2204,15 @@ function bkPicked(item) {
       if (answers.includes(button.dataset.value)) button.classList.add('bk-correct');
       else if (chosen.has(button.dataset.value)) button.classList.add('bk-chosen');
     }
-    // The right verb is already lit up in a do/make line: naming it again is for
-    // a screen reader, and the voice says the whole phrase
-    if (phrase) verdict.replaceChildren(state === 'right' ? '✓' : '✗',
-      h('span', {class: 'vh'}, ` ${item.answer} ${phrase}`),
-      speakButton(`${item.answer} ${phrase}`));
-    else verdict.replaceChildren(state === 'right' ? '✓'
+    // The right verb is already lit up in a do/make line: saying it in words is
+    // for a screen reader, which may pass over a tick
+    if (phrase) {
+      verdict.replaceChildren(
+        h('span', {'aria-hidden': 'true'}, state === 'right' ? '✓' : '✗'),
+        h('span', {class: 'vh'}, `${state === 'right' ? 'Right' : 'Wrong'}: ${item.answer} ${phrase}`));
+      // Beside the live region, not in it, or its label is read out every time
+      row.querySelector('.bk-answer').append(speakButton(`${item.answer} ${phrase}`));
+    } else verdict.replaceChildren(state === 'right' ? '✓'
       : h('span', {}, '✗ ', h('b', {}, answers.join(two ? ' · ' : ''))));
     note.textContent = item.note || '';
     if (!item.given || item.given.state !== state) bkKeep(item, state, typed);
@@ -2237,7 +2245,7 @@ function bkPicked(item) {
   if (phrase) row.append(
     h('div', {class: 'bk-verbs', role: 'group', 'aria-label': `do or make: ${phrase}`}, ...buttons),
     h('p', {class: 'bk-prompt'}, phrase),
-    h('div', {class: 'bk-answer', role: 'status'}, verdict, note));
+    h('div', {class: 'bk-answer'}, h('div', {class: 'bk-said', role: 'status'}, verdict, note)));
   else row.append(h('div', {class: 'bk-options' + (two || short ? ' bk-two' : '')}, ...buttons),
     h('div', {class: 'bk-answer'}, verdict, note));
   if (item.given) {

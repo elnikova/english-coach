@@ -1,6 +1,7 @@
 """SQLite database: materials, vocabulary and spaced repetition."""
 
 import json
+import os
 import secrets
 import sqlite3
 from contextlib import closing
@@ -13,11 +14,21 @@ DEFAULT_CATEGORIES = [
 ]
 FALLBACK_CATEGORY = "Other"  # words from a deleted category move here
 
-DATA = Path(__file__).resolve().parent.parent / "data"
-DB = DATA / "coach.db"
-UPLOADS = DATA / "uploads"
-BACKUPS = DATA / "backups"
+DEFAULT_DB = Path(__file__).resolve().parent.parent / "data" / "coach.db"
 KEEP_BACKUPS = 7  # how many daily copies of the database to keep
+
+
+def use(path: str | Path) -> None:
+    """Work with this database file. The uploads and the copies live beside it,
+    so a second database never mixes its files with the first one's."""
+    global DB, DATA, UPLOADS, BACKUPS
+    DB = Path(path).expanduser().resolve()
+    DATA = DB.parent
+    UPLOADS = DATA / "uploads"
+    BACKUPS = DATA / "backups"
+
+
+use(os.getenv("COACH_DB", "").strip() or DEFAULT_DB)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS materials (
@@ -85,7 +96,56 @@ CREATE TABLE IF NOT EXISTS book_exercises (
     options TEXT NOT NULL DEFAULT '[]', -- JSON list; empty for an exercise that is typed
     answer TEXT NOT NULL,               -- the right option, or the word, or two words as JSON
     note TEXT NOT NULL DEFAULT '',      -- shown once the answer is in, never before
+    item TEXT NOT NULL DEFAULT '',      -- its name in book_answers; set once and never changed
     UNIQUE (unit, kind, position)
+);
+CREATE TABLE IF NOT EXISTS book_words (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    term TEXT NOT NULL UNIQUE,          -- a word of the book; its card is looked up in words
+    unit INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS verb_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    position INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS irregular_verbs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL UNIQUE,
+    group_key TEXT NOT NULL,            -- verb_groups.key
+    base TEXT NOT NULL,
+    past TEXT NOT NULL,
+    participle TEXT NOT NULL,
+    translation TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',      -- only when something about the verb catches people out
+    position INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS tip_topics (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    position INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS tips (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL UNIQUE,
+    topic_key TEXT NOT NULL,            -- tip_topics.key
+    title TEXT NOT NULL,
+    text TEXT NOT NULL DEFAULT '',
+    examples TEXT NOT NULL DEFAULT '[]',    -- JSON: [{"right", "note", "wrong"}]
+    position INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS seed_applied (
+    section TEXT NOT NULL,              -- the part of seed_data.json the record is in
+    key TEXT NOT NULL,                  -- its key there
+    row_id INTEGER,                     -- the row it became; gone from the table = deleted by hand
+    source TEXT NOT NULL,               -- hash of the record as the file had it
+    stored TEXT NOT NULL,               -- hash of the row as seed.py left it; empty = not ours to change
+    at TEXT DEFAULT (datetime('now', 'localtime')),
+    PRIMARY KEY (section, key)
 );
 CREATE TABLE IF NOT EXISTS book_answers (
     item TEXT PRIMARY KEY,              -- g<word id> | c<word id> | x<exercise id>
@@ -130,11 +190,12 @@ CREATE INDEX IF NOT EXISTS words_favorite ON words(favorite, learned);
 CREATE INDEX IF NOT EXISTS words_category ON words(category);
 CREATE INDEX IF NOT EXISTS word_collections_collection ON word_collections(collection_id);
 CREATE INDEX IF NOT EXISTS activity_day ON activity(day);
+CREATE UNIQUE INDEX IF NOT EXISTS book_exercises_item ON book_exercises(item);
 """
 
 
 def connect() -> sqlite3.Connection:
-    DATA.mkdir(exist_ok=True)
+    DATA.mkdir(parents=True, exist_ok=True)
     UPLOADS.mkdir(exist_ok=True)
     conn = sqlite3.connect(DB, timeout=10)
     conn.row_factory = sqlite3.Row
@@ -157,6 +218,12 @@ def init() -> None:
                             conn.execute("PRAGMA table_info(book_exercises)")}
         if "note" not in exercise_columns:
             conn.execute("ALTER TABLE book_exercises ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+        if "item" not in exercise_columns:
+            conn.execute("ALTER TABLE book_exercises ADD COLUMN item TEXT NOT NULL DEFAULT ''")
+            # The names the answers are already kept under: a do/make pair goes by
+            # its phrase (what follows "____ "), the book's own by their place in it
+            conn.execute("UPDATE book_exercises SET item = 'x' || unit || '-' || kind || '-' ||"
+                         " CASE kind WHEN 'domake' THEN substr(prompt, 6) ELSE position END")
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(words)")}
         if "forms" not in columns:
             conn.execute("ALTER TABLE words ADD COLUMN forms TEXT DEFAULT ''")
@@ -515,11 +582,12 @@ def backup() -> Path | None:
     if not DB.exists():
         return None
     BACKUPS.mkdir(parents=True, exist_ok=True)
-    target = BACKUPS / f"coach-{date.today().isoformat()}.db"
+    target = BACKUPS / f"{DB.stem}-{date.today().isoformat()}.db"
     if not target.exists():
         with closing(connect()) as source, closing(sqlite3.connect(target)) as copy:
             source.backup(copy)
-    for old in sorted(BACKUPS.glob("coach-*.db"))[:-KEEP_BACKUPS]:
+    # Dated copies of this database only: not another one's, nor those made by hand
+    for old in sorted(BACKUPS.glob(f"{DB.stem}-????-??-??.db"))[:-KEEP_BACKUPS]:
         old.unlink(missing_ok=True)
     return target
 

@@ -138,6 +138,10 @@ CREATE TABLE IF NOT EXISTS tips (
     examples TEXT NOT NULL DEFAULT '[]',    -- JSON: [{"right", "note", "wrong"}]
     position INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS tip_known (
+    key TEXT PRIMARY KEY,               -- tips.key; apart from tips, so seed.py never touches it
+    at TEXT DEFAULT (datetime('now', 'localtime'))
+);
 CREATE TABLE IF NOT EXISTS seed_applied (
     section TEXT NOT NULL,              -- the part of seed_data.json the record is in
     key TEXT NOT NULL,                  -- its key there

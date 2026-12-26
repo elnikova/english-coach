@@ -171,8 +171,14 @@ def test_seed_empty(folder):
 
     data["words"].append({"key": "hedge", "term": "hedge", "translation": "живопліт"})
     data["tips"].append({"key": "b-tip", "topic": "later", "title": "Another"})
+    tips.set_known("a-tip", True)
     report, copy = grow(data, path)
     check("new records are added, and nothing else", total(report, "added") == 2, seed.summary(report))
+    record(data, "tips", "a-tip")["text"] = "Why not."
+    grow(data, path)
+    marked = tips.listing()["groups"][0]["tips"][0]
+    check("a known tip stays known when its text changes in the file",
+          marked["known"] and marked["text"] == "Why not.", str(marked))
     check("a copy is made before writing", copy and copy.exists())
     with sqlite3.connect(copy) as old:
         check("and it holds the database as it was",
@@ -1102,7 +1108,7 @@ def test_tips():
     listing = tips.listing()
     check("a tip reaches the page in the shape it draws", listing == {"groups": [
         {"key": "sample", "title": "Sample", "note_uk": "", "tips": [
-            {"title": "A tip", "text": "Why.",
+            {"key": "a-tip", "known": False, "title": "A tip", "text": "Why.",
              "examples": [{"right": "right", "note": "note", "wrong": "wrong"}]}]}]}, str(listing))
 
     server = web.ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)
@@ -1110,11 +1116,37 @@ def test_tips():
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/api/tips") as r:
             check("the page can fetch them", json.load(r) == listing)
+
+        def mark(body):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_port}/api/tips/known",
+                data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(request) as response:
+                    return response.status
+            except urllib.error.HTTPError as err:
+                return err.code
+
+        def is_known():
+            return tips.listing()["groups"][0]["tips"][0]["known"]
+
+        activity = db.query("SELECT COUNT(*) AS n FROM activity")
+        check("a tip can be marked as known", mark({"key": "a-tip", "known": True}) == 200 and is_known())
+        check("twice is the same as once", mark({"key": "a-tip", "known": True}) == 200 and is_known())
+        check("the word statistics do not move",
+              db.query("SELECT COUNT(*) AS n FROM activity") == activity)
+        check("and it can go back to learn",
+              mark({"key": "a-tip", "known": False}) == 200 and not is_known())
+        check("a tip that is not there is refused", mark({"key": "nope", "known": True}) == 404)
+        check("and so is a mark that says neither", mark({"key": "a-tip", "known": "no"}) == 400)
+        check("nothing is kept for either", not db.query("SELECT 1 FROM tip_known"))
     finally:
         server.shutdown()
         server.server_close()
     worker = (ROOT / "web" / "sw.js").read_text(encoding="utf-8")
     check("they are kept for offline use", "'/api/tips'" in worker)
+    page = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    check("a mark made offline waits in the queue", r"/^\/api\/tips\/known$/" in page)
 
 
 def test_domake_api():
@@ -1670,6 +1702,154 @@ def test_offline_deck():
     check("an empty vocabulary still makes a page", b"<html" in deck.render([]))
 
 
+def test_offline_queue():
+    """The queue of changes made with no server, run as it is in the page."""
+    print("\nThe offline queue")
+    import shutil
+    import subprocess
+    node = shutil.which("node")
+    if not node:
+        print("  skip node is not installed")
+        return
+    page = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    queue = page[page.index("const QUEUE_KEY"):page.index("/* The error message.")]
+    badge = page[page.index("function showOffline()"):page.index("window.addEventListener('online'")]
+    script = """
+const TIP_KNOWN = '/api/tips/known', store = {}, box = {dataset: {}, replaceChildren(...c) { this.kids = c; }};
+const localStorage = {getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = v; }};
+Object.defineProperty(globalThis, 'navigator', {value: {onLine: true}});
+const $ = () => box, h = (tag, attrs, text) => ({attrs, text});
+""" + queue + badge + """
+let sent = [], answer;
+globalThis.fetch = (path, o = {}) => {
+  if (o.method !== 'POST') return Promise.resolve(new Response('{}'));
+  sent.push(path + ' ' + o.body);
+  return answer(path, JSON.parse(o.body));
+};
+const ok = async () => new Response('{"ok":true}'), down = async () => { throw new TypeError('down'); };
+const status = (code) => async () => new Response('{}', {status: code});
+const mark = (key, known) => api(TIP_KNOWN, {body: {key, known}});
+const left = () => pending().map((c) => JSON.stringify(c.body));
+const reset = () => { store[QUEUE_KEY] = '[]'; sent = []; setUnsaved(0); showOffline(); };
+const out = {};
+(async () => {
+  answer = down; await mark('a', true);
+  let drop; answer = () => new Promise((_, no) => { drop = () => no(new TypeError('late')); });
+  const hanging = flushPending();
+  answer = down; await mark('b', true);
+  drop(); await hanging;
+  out.addedMeanwhile = left();
+
+  reset(); answer = down; await mark('a', true);
+  answer = ok; const res = await mark('a', false);
+  out.inOrder = [sent.slice(1), left(), !!res.queued];
+
+  reset(); answer = down; await api('/api/review/5', {body: {learned: true}});
+  answer = status(500); const kept = await api('/api/words/5', {body: {learned: false}});
+  out.behindFailing = [left(), !!kept.queued];
+  answer = ok; sent = []; await flushPending();
+  out.thenBoth = [sent, left()];
+
+  reset(); answer = down; await mark('a', true); await mark('b', true);
+  answer = (path, body) => status(body.key === 'a' ? 500 : 200)();
+  await flushPending();
+  out.onlyFailingStays = left();
+
+  reset(); answer = down; await mark('a', true);
+  sent = []; answer = ok; await Promise.all([flushPending(), flushPending()]);
+  out.sentOnce = sent.length;
+
+  reset(); answer = down; await mark('gone', true);
+  answer = status(404); await flushPending(); await api('/api/stats');
+  out.refused = [left(), box.hidden, box.kids[0]];
+  out.remembered = store[UNSAVED_KEY];
+  box.kids[2].attrs.onclick();
+  out.dismissed = [box.hidden, store[UNSAVED_KEY]];
+
+  // The first text hangs, a second one is typed, then the first request fails
+  reset(); let fail; const note = (text) => api('/api/words/7', {body: {note: text}});
+  answer = () => new Promise((_, no) => { fail = () => no(new TypeError('late')); });
+  const first = note('abc'); await new Promise((r) => setTimeout(r));
+  answer = down; const second = note('abcdef'); await new Promise((r) => setTimeout(r));
+  out.waitsItsTurn = sent.length;
+  out.writtenDown = [left(), box.hidden];
+  fail(); await Promise.all([first, second]);
+  out.typedTwice = left();
+  answer = ok; await flushPending();
+  out.runningLeft = running.size;
+
+  const back = () => api('/api/review/resume-all', {body: {}}).then(() => 'done', (e) => e.message);
+  reset(); answer = down; await api('/api/review/5', {body: {postpone: true}});
+  sent = []; answer = ok; out.resume = [await back(), sent];
+  reset(); answer = down; await api('/api/review/5', {body: {postpone: true}});
+  sent = []; answer = status(500); out.resumeRefused = [await back(), sent, left()];
+
+  reset(); answer = ok; await note('kept'); out.saved = left();
+  answer = status(404); out.refusedAtOnce = [await note('no').catch(() => 'refused'), left()];
+
+  const remove = () => api('/api/words/9', {method: 'DELETE'}).then(() => 'done', (e) => e.message);
+  reset(); answer = down; await mark('a', true); sent = [];
+  let tries = 0; const real = globalThis.fetch;
+  globalThis.fetch = (...a) => { tries++; return real(...a); };
+  out.noConnection = [await remove(), tries];
+  // Now with the change itself still hanging: one wait, not one after another
+  reset(); tries = 0;
+  answer = () => new Promise((_, no) => { fail = () => no(new TypeError('late')); });
+  const star = mark('a', true); await new Promise((r) => setTimeout(r));
+  const removing = remove(); fail(); await star;
+  out.stillHanging = [await removing, tries];
+  reset(); tries = 0;
+  answer = (path) => (path === '/api/chat' ? ok() : new Promise((_, no) => { fail = () => no(new TypeError('late')); }));
+  const slow = mark('a', true); await new Promise((r) => setTimeout(r));
+  out.chat = await api('/api/chat', {body: {text: 'hi'}}); fail(); await slow;
+
+  // Kept by the version of the page before this one: no id
+  reset(); store[QUEUE_KEY] = JSON.stringify([{path: TIP_KNOWN, method: 'POST', body: {key: 'old', known: true}}]);
+  answer = ok; await flushPending(); out.oldFormat = [sent.length, left()];
+  console.log(JSON.stringify(out));
+})();
+"""
+    run = subprocess.run([node, "-"], input=script, capture_output=True, text=True,
+                         encoding="utf-8", timeout=30)
+    check("the queue runs outside the page", run.returncode == 0, run.stderr[-600:])
+    if run.returncode:
+        return
+    out = json.loads(run.stdout)
+    a, b = '{"key":"a","known":true}', '{"key":"b","known":true}'
+    check("a change made while the queue is going out is not lost", out["addedMeanwhile"] == [a, b], str(out))
+    check("an older change to the same thing goes before a newer one", out["inOrder"]
+          == [[f"/api/tips/known {a}", '/api/tips/known {"key":"a","known":false}'], [], False], str(out))
+    check("and while it cannot go, the newer one waits behind it",
+          out["behindFailing"] == [['{"learned":true}', '{"learned":false}'], True], str(out))
+    check("then both go, in order", out["thenBoth"]
+          == [['/api/review/5 {"learned":true}', '/api/words/5 {"learned":false}'], []], str(out))
+    check("one failing change does not hold up the others", out["onlyFailingStays"] == [a], str(out))
+    check("two runs at once send a change once", out["sentOnce"] == 1, str(out))
+    check("a refused change is reported, and a later read does not wipe it",
+          out["refused"][:2] == [[], False] and "could not be saved" in out["refused"][2], str(out))
+    check("even after a reload", out["remembered"] == "1", str(out))
+    check("until it is dismissed", out["dismissed"] == [True, "0"], str(out))
+    check("a second edit waits for the one still on its way", out["waitsItsTurn"] == 1, str(out))
+    check("both are written down before any answer, and not shown as waiting",
+          out["writtenDown"] == [['{"note":"abc"}', '{"note":"abcdef"}'], True], str(out))
+    check("a saved change is crossed out", out["saved"] == [], str(out))
+    check("and so is one refused at once", out["refusedAtOnce"] == ["refused", []], str(out))
+    check("with no connection a deletion is not tried after the queue",
+          "needs the app" in out["noConnection"][0] and out["noConnection"][1] == 1, str(out))
+    check("nor after a change that was still hanging",
+          "needs the app" in out["stillHanging"][0] and out["stillHanging"][1] == 1, str(out))
+    check("a chat message does not wait for cards", out["chat"] == {"ok": True}, str(out))
+    check("a change kept by the earlier page still goes out", out["oldFormat"] == [1, []], str(out))
+    check("so the newer text is the last to be saved",
+          out["typedTwice"] == ['{"note":"abc"}', '{"note":"abcdef"}'], str(out))
+    check("and nothing is left waiting for a finished one", out["runningLeft"] == 0, str(out))
+    later = '/api/review/5 {"postpone":true}'
+    check("“Later” goes before “Bring them back”", out["resume"]
+          == ["done", [later, "/api/review/resume-all {}"]], str(out))
+    check("and while it cannot go, nothing is brought back", "still waiting" in out["resumeRefused"][0]
+          and out["resumeRefused"][1:] == [[later], ['{"postpone":true}']], str(out))
+
+
 def test_filler():
     """The background job that fills out short cards, with the model stubbed."""
     print("\nFilling out short cards")
@@ -2086,6 +2266,7 @@ def main():
         test_session_deck()
         test_warmup()
         test_offline_deck()
+        test_offline_queue()
         test_filler()
         test_import()
         test_one_list_of_levels()

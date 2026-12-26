@@ -493,6 +493,15 @@ def book_answer(data):
     return {"ok": True}
 
 
+def tip_known(data):
+    known = data.get("known")
+    if not isinstance(known, bool):
+        raise ApiError(400, "Known or not?")
+    if not tips.set_known(str(data.get("key", "")), known):
+        raise ApiError(404, "Tip not found")
+    return {"ok": True, "known": known}
+
+
 def warmup_answer(data):
     """Record one answer. The app checks as you type; this is the honest copy,
     checked again here against the sheet the server holds."""
@@ -799,6 +808,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/warmup": warmup_new,
             "/api/warmup/answer": warmup_answer,
             "/api/book/answer": book_answer,
+            "/api/tips/known": tip_known,
             "/api/import": import_file,
             "/api/undo": undo,
             "/api/assistant": assistant_send,

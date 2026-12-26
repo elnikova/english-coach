@@ -217,13 +217,33 @@
   }
 
 
-/* Tips. Two columns where there is room: a tip is short, and one column on a
-   wide screen would be mostly empty space. */
+/* Tips. A topic is a small card with its name; an opened one takes the whole
+   row, and the tips in it stand in columns where there is room. */
+.tp-topics { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr)); }
+  .tp-topics .group { min-width: 0; }
+  .tp-topics .group[open] { grid-column: 1 / -1; }
+  .tp-topics .gname { min-width: 0; overflow-wrap: anywhere; }
+  .tp-topics .gbody { gap: 10px; }
+  .tp-topics .gbody > p { margin: 0; }
 .tp-tips { display: grid; gap: 0 32px; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); }
-  .tp-tip { padding: 14px 0; border-top: 1px solid var(--line); min-width: 0; overflow-wrap: anywhere; }
-  .tp-tip h4 { margin: 0 0 4px; font: 600 16px/1.4 var(--sans); }
-  .tp-tip p { margin: 0 0 4px; font-size: 14.5px; }
-  .tp-tip .examples li { border-top: 0; padding: 5px 0; }
+  .tp-tip { border-top: 1px solid var(--line); min-width: 0; overflow-wrap: anywhere; }
+  .tp-tip > summary { list-style: none; cursor: pointer; padding: 11px 0; display: flex;
+                      align-items: center; gap: 8px; font: 600 16px/1.4 var(--sans); }
+  .tp-tip > summary::-webkit-details-marker { display: none; }
+  .tp-tip > summary::after { content: '▾'; margin-left: auto; color: var(--muted); }
+  .tp-tip[open] > summary::after { content: '▴'; }
+  .tp-tip > summary:hover .tp-title { color: var(--accent); }
+  .tp-title { min-width: 0; }
+  .tp-tip .tp-body { padding-bottom: 16px; }
+  .tp-tip .tp-body .btn { margin-top: 8px; }
+  .tp-body p { margin: 0 0 4px; font-size: 14.5px; }
+  .tp-body .examples li { border-top: 0; padding: 5px 0; }
+  .tp-body .btn.ok { border-color: var(--ok); color: var(--ok); }
+  .tp-body .btn.ok:hover { background: var(--ok); border-color: var(--ok); color: #fff; }
+  .tp-card { box-shadow: var(--shadow-lg); overflow-wrap: anywhere; }
+  .tp-card:focus { outline: none; }
+  #tp-list .stage { width: 100%; }   /* or the card is as wide as its text, and jumps on Show */
+  .tp-front { margin: 28px 0 20px; font: 600 30px/1.25 var(--serif); }
   .tp-wrong { color: var(--bad); font-size: 14px; }
 
 

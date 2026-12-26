@@ -13,8 +13,9 @@ function h(tag, attrs, ...children) {
     if (child != null && child !== false && child !== '' && child !== 0) node.append(child);
   return node;
 }
-/* Changes made while the laptop was out of reach. They sit in the phone's
-   browser until the app answers again, then go out one by one. */
+/* Changes the laptop has not confirmed. They sit in the phone's browser until
+   the app answers, and those it could not be reached for go out one by one
+   later. */
 const QUEUE_KEY = 'coach-pending';
 let staleData = false;          // the latest data came from the cache, not the laptop
 function pending() {
@@ -38,48 +39,154 @@ const QUEUEABLE = [
   /^\/api\/words\/\d+\/collections$/,
   /^\/api\/materials\/\d+$/,                    // lesson notes and level
   /^\/api\/warmup\/answer$/,                   // one answer on today's sheet
+  /^\/api\/tips\/known$/,                      // a tip known, or back to learn
 ];
 function canQueue(path, method) {
   const clean = String(path).split('?')[0];
   return method !== 'DELETE' && QUEUEABLE.some((shape) => shape.test(clean));
 }
-function queueChange(path, options) {
-  const list = pending();
-  list.push({path, method: options.method || 'POST', body: options.body || null});
-  const kept = savePending(list);
-  showOffline();
-  return kept;
+/* Being sent by this page at the moment: written down like the rest, but not
+   for the queue to send a second time, nor to be shown as waiting. */
+const live = new Set();
+const waitingChanges = () => pending().filter((c) => !live.has(c.id));
+function dropChange(item) {
+  const list = pending(), text = JSON.stringify(item);
+  // A change kept by an earlier version of the page has no id
+  const at = list.findIndex((c) => (item.id ? c.id === item.id : JSON.stringify(c) === text));
+  if (at >= 0) list.splice(at, 1);
+  return savePending(list);
 }
-async function flushPending() {
-  const list = pending();
-  if (!list.length) return;
-  const left = [], failed = [];
-  for (const item of list) {
+/* What a change is about. Two changes to the same thing only mean what they
+   should in the order they were made; the rest do not depend on each other. */
+function changeTarget(path, body) {
+  const clean = String(path).split('?')[0];
+  const word = /^\/api\/(?:words|review)\/(\d+)/.exec(clean);
+  return word ? 'word ' + word[1] : `${clean} ${(body && (body.key || body.id)) || ''}`;
+}
+const isWaiting = (target) => waitingChanges().some((c) => changeTarget(c.path, c.body) === target);
+
+/* Changes the app refused. Said until dismissed, a reload included: they are
+   no longer in the queue, so nothing else remembers them. */
+const UNSAVED_KEY = 'coach-unsaved';
+let unsaved = 0;
+try { unsaved = Number(localStorage.getItem(UNSAVED_KEY)) || 0; } catch (e) {}
+function setUnsaved(count) {
+  unsaved = count;
+  try { localStorage.setItem(UNSAVED_KEY, String(count)); } catch (e) { /* this page still knows */ }
+}
+let flushing = null;
+/** Send what is waiting. Asked again while it runs, it is still the same run.
+    Gives back false when there was no connection to send it over. */
+function flushPending() {
+  if (!flushing) flushing = sendPending().finally(() => { flushing = null; });
+  return flushing;
+}
+/* The queue is read again at every step and only the change just sent is taken
+   out of it: a request can hang for a long time, and what was added meanwhile
+   must still be there afterwards. */
+async function sendPending() {
+  if (!waitingChanges().length) return true;
+  const held = new Set();
+  let tips = false, reached = true;
+  for (;;) {
+    const item = waitingChanges().find((c) => !held.has(changeTarget(c.path, c.body)));
+    if (!item) break;
+    let res;
     try {
-      const res = await fetch(item.path, {
+      res = await fetch(item.path, {
         method: item.method,
         headers: item.body ? {'Content-Type': 'application/json'} : undefined,
         body: item.body ? JSON.stringify(item.body) : undefined,
       });
-      // 5xx is the server's fault, so try again later. 4xx means this change
-      // no longer makes sense (the word is gone, the collection does not exist):
-      // drop it from the queue, but do not pretend it went through.
-      if (res.status >= 500) left.push(item);
-      else if (!res.ok) failed.push(item);
-    } catch (e) { left.push(item); }   // still no connection — keep it for later
+    } catch (e) { reached = false; break; }   // everything waits for later
+    // 5xx is the server's fault, so try again later, and let nothing newer
+    // about the same thing go ahead of it
+    if (res.status >= 500) { held.add(changeTarget(item.path, item.body)); continue; }
+    if (!dropChange(item)) break;
+    // 4xx means this change no longer makes sense (the word is gone, the
+    // collection does not exist): it is dropped, but not passed off as saved.
+    if (!res.ok) setUnsaved(unsaved + 1);
+    if (item.path === TIP_KNOWN) tips = true;
   }
-  savePending(left);
   showOffline();
-  if (failed.length) {
-    const box = $('offline');
-    box.hidden = false;
-    box.textContent = `${failed.length} ${failed.length === 1 ? 'change' : 'changes'}`
-      + ' could not be saved — open the card and check it.';
-  }
+  // The saved tips are from before these marks, and nothing else would renew them
+  if (tips) api('/api/tips').catch(() => {});
+  return reached;
+}
+/* Changes on their way right now, by what they are about. A request to a laptop
+   that is asleep hangs for a long time and only then joins the queue, so a
+   newer change to the same thing waits for it to end one way or the other. */
+const running = new Map();
+function inTurn(target, send) {
+  const mine = (running.get(target) || Promise.resolve()).then(send, send);
+  running.set(target, mine);
+  const done = () => { if (running.get(target) === mine) running.delete(target); };
+  mine.then(done, done);
+  return mine;
+}
+
+// Nothing here changes a card or depends on one, so it need not wait for them
+const UNORDERED = ['/api/start', '/api/chat', '/api/book/answer', '/api/assistant/reset'];
+function needsComputer() {
+  // Nothing is pretended here: this one needs the laptop, so it waits for you
+  const error = new Error('This needs the app on your computer, so it has to wait'
+                          + ' until it is reachable again');
+  error.offline = true;
+  return error;
 }
 
 async function api(path, options = {}) {
   const method = options.method || (options.body ? 'POST' : 'GET');
+  if (method === 'GET') return request(path, method, options);
+  if (canQueue(path, method)) return change(path, method, options);
+  if (!UNORDERED.includes(path)) {
+    // This may touch many things at once, so whatever was changed before goes
+    // first. When that finds no connection, trying again here would only hang
+    // for as long once more.
+    const ended = await Promise.allSettled([...running.values()]);
+    if (ended.some((r) => r.value && r.value.offline)) throw needsComputer();
+    if (waitingChanges().length && !await flushPending()) throw needsComputer();
+    if (waitingChanges().length && path === '/api/review/resume-all') {
+      // A “Later” still waiting would put its card off again after this
+      throw new Error('Earlier changes are still waiting to be saved — try again when they are');
+    }
+  }
+  return request(path, method, options);
+}
+/* A change that may wait. It is written down before it is sent and crossed out
+   when the app has answered, so closing the page in between loses nothing. */
+function change(path, method, options) {
+  const item = {id: Date.now().toString(36) + Math.random().toString(36).slice(2),
+                path, method, body: options.body || null};
+  const target = changeTarget(path, item.body);
+  live.add(item.id);
+  const kept = savePending([...pending(), item]);
+  const hold = (offline) => {
+    live.delete(item.id);
+    if (!kept) throw new Error('There is no room left in this browser to hold the change —'
+                               + ' nothing was saved');
+    showOffline();
+    return {ok: true, queued: true, offline};
+  };
+  return inTurn(target, async () => {
+    // An older change to the same thing goes first, or arriving later it would
+    // undo this one. While it cannot go, this one waits behind it.
+    if (isWaiting(target)) {
+      const reached = await flushPending();
+      if (isWaiting(target)) return hold(!reached);
+    }
+    try {
+      const data = await request(path, method, options);
+      dropChange(item);
+      return data;
+    } catch (err) {
+      if (err.offline) return hold(true);
+      dropChange(item);                  // refused, and the caller says so
+      throw err;
+    } finally { live.delete(item.id); }
+  });
+}
+async function request(path, method, options) {
   let res;
   try {
     res = await fetch(path, {
@@ -93,16 +200,7 @@ async function api(path, options = {}) {
       staleData = true; showOffline();        // say it on screen, not only here
       throw new Error('No connection to the app');
     }
-    if (!canQueue(path, method)) {
-      // Nothing is pretended here: this one needs the laptop, so it waits for you
-      throw new Error('This needs the app on your computer, so it has to wait'
-                      + ' until it is reachable again');
-    }
-    if (!queueChange(path, {method, body: options.body})) {
-      throw new Error('There is no room left in this browser to hold the change —'
-                      + ' nothing was saved');
-    }
-    return {ok: true, queued: true};
+    throw needsComputer();
   }
   if (method === 'GET') {
     // The worker marks cached snapshots — that is how we know the laptop is away
@@ -151,7 +249,8 @@ function showError(node, err) { node.textContent = errorText(err); node.hidden =
 
 /* “Deleted — Undo”. Instead of a question before the action: it happens at
    once, and there are a few seconds to change your mind. A wrong press then
-   costs one click, not a card. */
+   costs one click, not a card. `token` is the key to the trash, or a function
+   that takes the change back when nothing was deleted. */
 let undoTimer = null;
 function showUndo(text, token, after) {
   const box = $('undo'), go = $('undo-go');
@@ -170,7 +269,7 @@ function showUndo(text, token, after) {
   go.onclick = async () => {
     go.disabled = true;
     try {
-      await api('/api/undo', {body: {token}});
+      await (typeof token === 'function' ? token() : api('/api/undo', {body: {token}}));
       $('undo-text').textContent = 'Brought back.';
       go.textContent = '';
       clearTimeout(undoTimer);
@@ -1535,10 +1634,9 @@ document.addEventListener('keydown', (e) => {
 
 /* Swiping on a phone flips cards like the arrows. Vertical movement is left
    to scrolling and a short tap to the buttons, so only a clear horizontal
-   gesture counts. The listener sits on #review-stage itself: its contents are
+   gesture counts. The listener sits on the stage itself: its contents are
    redrawn, but the element stays the same. */
-(function enableSwipe() {
-  const stage = $('review-stage');
+function onSwipe(stage, move) {
   const MIN = 60;           // the shortest gesture that counts, px
   let x0 = 0, y0 = 0, tracking = false;
   stage.addEventListener('touchstart', (e) => {
@@ -1546,23 +1644,21 @@ document.addEventListener('keydown', (e) => {
     if (tracking) { x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; }
   }, {passive: true});
   stage.addEventListener('touchend', (e) => {
-    if (!tracking || !reviewActions || !reviewActions.move) return;
+    if (!tracking) return;
     tracking = false;
     const dx = e.changedTouches[0].clientX - x0, dy = e.changedTouches[0].clientY - y0;
     if (Math.abs(dx) < MIN || Math.abs(dx) < Math.abs(dy) * 1.5) return;
-    reviewActions.move(dx < 0 ? 1 : -1);   // left is next, right is previous
+    move(dx < 0 ? 1 : -1);   // left is next, right is previous
   }, {passive: true});
-})();
+}
+onSwipe($('review-stage'), (step) => reviewActions && reviewActions.move && reviewActions.move(step));
 
 /* The controls hint. It used to be a line under the card and took up room
    every time; now it is a “?” that opens on a click — a phone has no hover,
    so a plain title would not do. */
-function helpTip(browsing) {
+function helpTip(rows) {
   const tip = h('div', {class: 'help-tip', hidden: true, role: 'tooltip'},
-    h('div', null, h('kbd', null, 'Space'), ' show answer'),
-    h('div', null, h('kbd', null, '1'), browsing ? ' back to study' : ' learned'),
-    ...(browsing ? [] : [h('div', null, h('kbd', null, '2'), ' later')]),
-    h('div', null, h('kbd', null, '←'), h('kbd', null, '→'), ' flip through'),
+    ...rows.map(([keys, does]) => h('div', null, ...keys.map((key) => h('kbd', null, key)), ' ' + does)),
     h('div', null, 'Swipe left or right on a phone'));
   const btn = h('button', {class: 'help-btn', type: 'button', 'aria-expanded': 'false',
     'aria-label': 'How to use this page',
@@ -1814,7 +1910,8 @@ loaders.review = async () => {
                          learned, 'ok'))),
         h('div', {style: 'margin-top:14px'}, reviewFront(w, side)),
         reveal, back, bottom),
-      helpTip(browsing));
+      helpTip([[['Space'], 'show answer'], [['1'], browsing ? 'back to study' : 'learned'],
+               ...(browsing ? [] : [[['2'], 'later']]), [['←', '→'], 'flip through']]));
   }
   show();
 };
@@ -2008,14 +2105,23 @@ $('iv-search').addEventListener('input', () => ivData && ivDraw());
 $('iv-groups').addEventListener('change', (e) => { ivGroup = e.target.value; if (ivData) ivDraw(); });
 
 // ---------- Tips ----------
-/* Short rules of thumb, written down in coach/tips.py. Same idea as the verbs:
-   everything arrives at once, and the search and the topic list narrow it here. */
-let tpData = null;
+/* Short rules of thumb, read from the database. Everything arrives at once, and
+   the search, the topic and the “known” mark narrow it here. The same tips are
+   either a list of titles that open, or cards to go through one at a time. */
+const TIP_KNOWN = '/api/tips/known';
+const TIP_SHOW = [['learn', 'To learn'], ['known', 'Known'], ['all', 'All']];
+const TIP_MODES = [['list', 'List'], ['cards', 'Cards']];
+let tpData = null, tpShow = 'learn', tpMode = 'list';
+let tpDeck = [], tpIndex = 0, tpActions = null;
+let tpSearched = false;          // the list on screen was drawn for a search
+const tpOpen = new Set();        // the topics and tips left open, by data-key
 
 function tpMatches(tip, query) {
   return !query || [tip.title, tip.text, ...tip.examples.flatMap((x) => [x.right, x.note, x.wrong])]
     .some((field) => field.toLowerCase().includes(query));
 }
+// Phones type a curly apostrophe, and the tips are written with a straight one
+function tpQuery() { return $('tp-search').value.trim().toLowerCase().replace(/[’‘ʼ`]/g, "'"); }
 
 function tpExample(x) {
   return h('li', {},
@@ -2023,42 +2129,245 @@ function tpExample(x) {
     x.wrong && h('div', {class: 'tp-wrong'}, 'not ', h('s', {}, x.wrong)),
     x.note && h('div', {class: 'uk'}, x.note));
 }
+function tpBody(t) {
+  return [h('p', {}, t.text),
+          t.examples.length > 0 && h('ul', {class: 'examples'}, t.examples.map(tpExample))];
+}
+function tpKnownButton(t, onclick) {
+  return h('button', {class: t.known ? 'btn sm' : 'btn sm ok', type: 'button', onclick},
+    t.known ? '↩ Back to learn' : '✓ Known');
+}
 
+/** Save the mark, on the server or in the queue. Gives back the error, or
+    nothing when it is kept: where to say it depends on who asked. */
+async function tpSave(tip, known) {
+  // The page is newer than the running server: it did not say which tip is which
+  if (!tip.key) return new Error('Marking tips needs the newer server code: restart python web.py');
+  let res;
+  try { res = await api(TIP_KNOWN, {body: {key: tip.key, known}}); }
+  catch (err) { return err; }
+  tip.known = known;
+  if (res.queued) return null;
+  // The saved copy still has the old mark, and offline it is all there is
+  api('/api/tips').catch(() => {});
+  return null;
+}
+
+/* Show a mark that was made a moment ago, when the person may already be
+   somewhere else on the page: nothing they opened closes or loses its place. */
+function tpRefresh(tip) {
+  const list = $('tp-list');
+  if (tpMode === 'cards') {
+    if (!tpActions) return tpDraw();       // no card on screen, maybe there is one now
+    tpPick();
+    const entry = tpDeck[tpIndex];
+    if (entry && entry.tip !== tip) return;
+    const back = list.querySelector('.tp-card .flip');
+    return tpCard(list.contains(document.activeElement), !!back && !back.hidden);
+  }
+  const inOpenTopics = () => [...list.querySelectorAll('.group[open] .tp-tip')];
+  const place = inOpenTopics().findIndex((row) => row.dataset.key === tip.key);
+  const focused = list.contains(document.activeElement) || document.activeElement === document.body;
+  tpDraw();
+  if (place < 0 || !focused) return;
+  const now = inOpenTopics();
+  const next = now.find((row) => row.dataset.key === tip.key) || now[Math.min(place, now.length - 1)]
+    || list.querySelector('.group');       // that was the last tip of the only open topic
+  if (next) next.querySelector('summary').focus({preventScroll: true});
+}
+
+/** Redraw the controls and return the topics with the tips to show. */
+function tpPick() {
+  const query = tpQuery(), pick = $('tp-topic');
+  const found = tpData.groups.map((g) => ({...g, tips: g.tips.filter((t) => tpMatches(t, query))}));
+  // A search looks through every tip: “nothing found” about one that is only
+  // marked as known would be a lie
+  const show = query ? 'all' : tpShow;
+  const shows = (t, which) => which === 'all' || !!t.known === (which === 'known');
+  // A topic the search has emptied gives way to all of them, or the page would
+  // say "nothing" while the tip sits one topic over
+  const topic = found.some((g) => g.key === pick.value && g.tips.length) ? pick.value : '';
+  const count = (groups, which) =>
+    groups.reduce((sum, g) => sum + g.tips.filter((t) => shows(t, which)).length, 0);
+  pick.replaceChildren(h('option', {value: ''}, `All topics (${count(found, show)})`),
+    ...found.map((g) => h('option', {value: g.key, disabled: !g.tips.length},
+                          `${g.title} (${count([g], show)})`)));
+  pick.value = topic;
+  const inTopic = found.filter((g) => !topic || g.key === topic);
+  segment($('tp-show'), TIP_SHOW.map(([key, label]) =>
+    [key, label, String(count(inTopic, key)), !!query && key !== 'all']), show,
+    (key) => { tpShow = key; tpDraw(); });
+  segment($('tp-mode'), TIP_MODES, tpMode, (key) => { tpMode = key; tpDraw(); });
+  return inTopic.map((g) => ({...g, tips: g.tips.filter((t) => shows(t, show))}))
+    .filter((g) => g.tips.length);
+}
+
+function tpEmpty() {
+  if (tpQuery()) return h('div', {class: 'empty'},
+    'No tip matches that. Try one word, in English or Ukrainian.');
+  if (tpShow === 'known') return h('div', {class: 'empty'},
+    'Nothing marked as known here yet.');
+  return h('div', {class: 'empty'}, h('p', {}, 'All known here.'),
+    h('button', {class: 'btn', type: 'button', onclick: () => { tpShow = 'known'; tpDraw(); }},
+      'Look through known'));
+}
+
+/* What is open on screen now. A search opens everything it finds by itself, so
+   that says nothing about what the person had open. A topic that is not drawn
+   at the moment keeps what was known about it. */
+function tpRemember() {
+  if (tpSearched) return;
+  for (const row of document.querySelectorAll('#tp-list details[data-key]'))
+    if (row.open) tpOpen.add(row.dataset.key); else tpOpen.delete(row.dataset.key);
+}
+
+/** Draw everything again, with what was open left open. */
 function tpDraw() {
+  tpRemember();
+  tpSearched = false;
+  tpActions = null;
+  $('tp-error').hidden = true;
   // Nothing written yet: a search box over an empty page would only confuse
   const empty = !tpData.groups.length;
   document.querySelector('#tips .iv-tools').hidden = empty;
   if (empty) return $('tp-list').replaceChildren(h('div', {class: 'empty'}, 'No tips here yet.'));
-  // Phones type a curly apostrophe, and the tips are written with a straight one
-  const query = $('tp-search').value.trim().toLowerCase().replace(/[’‘ʼ`]/g, "'");
-  const pick = $('tp-topic');
-  const found = tpData.groups.map((g) => ({...g, tips: g.tips.filter((t) => tpMatches(t, query))}));
-  const total = found.reduce((sum, g) => sum + g.tips.length, 0);
-  // A topic the search has emptied gives way to all of them, or the page would
-  // say "nothing" while the tip sits one topic over
-  const topic = found.some((g) => g.key === pick.value && g.tips.length) ? pick.value : '';
-  pick.replaceChildren(h('option', {value: ''}, `All topics (${total})`),
-    ...found.map((g) => h('option', {value: g.key, disabled: !g.tips.length},
-                          `${g.title} (${g.tips.length})`)));
-  pick.value = topic;
-
-  const shown = found.filter((g) => g.tips.length && (!topic || g.key === topic));
-  $('tp-list').replaceChildren(...(shown.length ? shown.map((g) => h('div', {class: 'card'},
-    h('h3', {class: 'sec'}, g.title),
-    h('p', {class: 'muted small'}, g.note_uk),
-    h('div', {class: 'tp-tips'}, g.tips.map((t) => h('article', {class: 'tp-tip'},
-      h('h4', {}, t.title),
-      h('p', {}, t.text),
-      t.examples.length > 0 && h('ul', {class: 'examples'}, t.examples.map(tpExample)))))))
-    : [h('div', {class: 'empty'}, 'No tip matches that. Try one word, in English or Ukrainian.')]));
+  const shown = tpPick();
+  if (!shown.length) return $('tp-list').replaceChildren(tpEmpty());
+  if (tpMode === 'cards') {
+    tpDeck = shown.flatMap((g) => g.tips.map((tip) => ({tip, topic: g.title})));
+    tpIndex = 0;
+    return tpCard();
+  }
+  // A topic is one word until it is opened. What the search found may be deep
+  // inside, so there everything comes open, and so does a topic picked by name.
+  const searching = tpSearched = !!tpQuery(), picked = $('tp-topic').value;
+  $('tp-list').replaceChildren(h('div', {class: 'tp-topics'}, shown.map((g) => {
+    const key = 'topic ' + g.key;
+    return h('details', {class: 'group', 'data-key': key,
+                         open: searching || picked === g.key || tpOpen.has(key)},
+      h('summary', {}, h('span', {class: 'gname'}, g.title),
+        h('span', {class: 'muted small'}, String(g.tips.length))),
+      h('div', {class: 'gbody'}, g.note_uk && h('p', {class: 'muted small'}, g.note_uk),
+        h('div', {class: 'tp-tips'}, g.tips.map((t) => tpRow(t, searching || tpOpen.has(t.key))))));
+  })));
 }
 
+function tpRow(t, open) {
+  const button = tpKnownButton(t, () => tpMark(t, button));
+  return h('details', {class: 'tp-tip', open, 'data-key': t.key},
+    h('summary', {}, h('span', {class: 'tp-title'}, t.title),
+      t.known && h('span', {class: 'chip done'}, 'known')),
+    h('div', {class: 'tp-body'}, ...tpBody(t), button));
+}
+
+/* A mark made in the list. The tip may leave the list at once, so there is an
+   Undo, and the focus goes to whatever took its place. */
+async function tpMark(tip, button) {
+  const known = !tip.known;
+  button.disabled = true;
+  const failed = await tpSave(tip, known);
+  if (failed) { button.disabled = false; return showError($('tp-error'), failed); }
+  tpRefresh(tip);
+  showUndo(`${tip.title}: ${known ? 'known' : 'back to learn'}.`, async () => {
+    const err = await tpSave(tip, !known);
+    if (err) throw err;                    // the message with the Undo says it
+  }, () => tpRefresh(tip));
+}
+
+/* One card. The deck stays as it was when it was opened: a tip marked as known
+   keeps its place, so Previous always leads back to it and to its way back. */
+function tpCard(focus, open) {
+  const stage = $('tp-list');
+  const total = tpDeck.length, entry = tpDeck[tpIndex];
+  const move = (step) => {
+    const to = tpIndex + step;
+    if (to < 0 || to > total) return;
+    tpIndex = to;
+    tpCard(true);
+  };
+  const nav = h('div', {class: 'row rv-nav'},
+    h('button', {class: 'btn sm', type: 'button', disabled: tpIndex === 0,
+                 onclick: () => move(-1)}, '← Previous'),
+    h('span', {class: 'muted small'}, entry ? `Tip ${tpIndex + 1} of ${total}` : 'The end'),
+    h('button', {class: 'btn sm', type: 'button', disabled: !entry,
+                 onclick: () => move(1)}, 'Next →'));
+  let card;
+  if (!entry) {
+    const known = tpDeck.filter(({tip}) => tip.known).length;
+    tpActions = {move};
+    card = h('div', {class: 'card', tabindex: '-1'},
+      h('h3', {}, 'That was the last one'),
+      h('p', {class: 'muted'}, `${known} of ${total} known.`),
+      h('button', {class: 'btn primary', type: 'button', onclick: () => {
+        tpDraw();
+        const first = stage.querySelector('.tp-card');
+        if (first) first.focus({preventScroll: true});
+      }}, 'Start again'));
+  } else {
+    const {tip, topic} = entry;
+    let busy = false;
+    const mark = async () => {
+      if (busy) return;
+      busy = button.disabled = true;
+      const known = !tip.known;
+      const failed = await tpSave(tip, known);
+      if (failed) { busy = button.disabled = false; return showError($('tp-error'), failed); }
+      // The answer may come after the person has moved on, or left the cards
+      if (tpMode !== 'cards' || !card.isConnected) return tpRefresh(tip);
+      tpPick();
+      if (known) move(1); else tpCard(true);
+    };
+    const button = tpKnownButton(tip, mark);
+    const back = h('div', {class: 'flip tp-body', hidden: !open}, ...tpBody(tip));
+    const reveal = h('button', {class: 'btn primary', type: 'button', hidden: !!open,
+                                onclick: () => flip()}, 'Show');
+    const flip = () => {
+      back.hidden = false; reveal.hidden = true;
+      tpActions = {act: mark, move};
+      card.focus({preventScroll: true});     // the button that had it is gone
+    };
+    card = h('div', {class: 'card tp-card', tabindex: '-1'},
+      h('div', {class: 'row rv-top'},
+        h('div', {class: 'row'}, h('span', {class: 'chip'}, topic),
+          tip.known && h('span', {class: 'chip done'}, 'known')),
+        button),
+      h('h3', {class: 'tp-front'}, tip.title),
+      reveal, back);
+    tpActions = open ? {act: mark, move} : {flip, act: mark, move};
+  }
+  $('tp-error').hidden = true;
+  stage.replaceChildren(h('div', {class: 'stage'}, nav, card,
+    helpTip([[['Space'], 'show the rule'], [['1'], 'known, or back to learn'],
+             [['←', '→'], 'flip through']])));
+  if (focus) card.focus({preventScroll: true});
+}
+
+document.addEventListener('keydown', (e) => {
+  if (!$('tips').classList.contains('on') || !tpActions) return;
+  if (e.ctrlKey || e.altKey || e.metaKey) return;      // Alt+← is the browser's Back
+  const on = document.activeElement.tagName;
+  if (/^(INPUT|TEXTAREA|SELECT)$/.test(on)) return;
+  if (e.key === 'ArrowLeft') { e.preventDefault(); tpActions.move(-1); }
+  else if (e.key === 'ArrowRight') { e.preventDefault(); tpActions.move(1); }
+  // On a button Space and Enter press that button
+  else if ((e.key === ' ' || e.key === 'Enter') && on !== 'BUTTON' && tpActions.flip) {
+    e.preventDefault(); tpActions.flip();
+  } else if (e.key === '1' && !e.repeat && tpActions.act) { e.preventDefault(); tpActions.act(); }
+});
+onSwipe($('tp-list'), (step) => tpActions && tpActions.move(step));
+
 loaders.tips = async () => {
-  if (tpData) return tpDraw();
+  if (tpData) return;                 // still on screen, the open card included
   showSkeleton($('tp-list'), 5);
   try {
-    tpData = await api('/api/tips');
-    $('tp-error').hidden = true;
+    // Marks still waiting for the laptop are not in what it, or the cache, sends.
+    // Read before asking: they may go out while the answer is on its way.
+    const waiting = new Map(pending().filter((c) => c.path === TIP_KNOWN)
+      .map((c) => [c.body.key, c.body.known]));
+    const data = await api('/api/tips');
+    for (const tip of data.groups.flatMap((g) => g.tips))
+      if (waiting.has(tip.key)) tip.known = waiting.get(tip.key);
+    tpData = data;
     tpDraw();
   } catch (err) { showError($('tp-error'), err); $('tp-list').replaceChildren(); }
 };
@@ -2476,16 +2785,21 @@ $('chat-voice').addEventListener('change', (e) => {
 function showOffline() {
   const box = $('offline');
   if (!box) return;
-  const waiting = pending().length;
+  const waiting = waitingChanges().length;
   const off = !navigator.onLine || staleData;
-  box.hidden = !off && !waiting;
-  box.textContent = off
-    ? (waiting ? `Offline — ${waiting} change${waiting > 1 ? 's' : ''} waiting to be saved`
-               : 'Offline — showing the last saved copy')
-    : `Reconnecting — ${waiting} change${waiting > 1 ? 's' : ''} to send`;
+  const text = [
+    off ? (waiting ? `Offline — ${waiting} change${waiting > 1 ? 's' : ''} waiting to be saved`
+                   : 'Offline — showing the last saved copy')
+        : waiting ? `Reconnecting — ${waiting} change${waiting > 1 ? 's' : ''} to send` : '',
+    unsaved ? `${unsaved} ${unsaved === 1 ? 'change' : 'changes'} could not be saved —`
+              + ' open the card and check it.' : '',
+  ].filter(Boolean).join(' · ');
+  box.hidden = !text;
+  if (box.dataset.text === text) return;   // the same words are not read out again
+  box.dataset.text = text;
+  box.replaceChildren(text, ...(unsaved ? [' ', h('button', {class: 'btn sm', type: 'button',
+    onclick: () => { setUnsaved(0); showOffline(); }}, 'Got it')] : []));
 }
-// flushPending updates the badge itself — it is not redrawn a second time,
-// so the message about changes that could not be saved is not wiped out.
 window.addEventListener('online', async () => { await flushPending(); refreshStats(); });
 window.addEventListener('offline', showOffline);
 

@@ -217,6 +217,16 @@
   }
 
 
+/* Tips. Two columns where there is room: a tip is short, and one column on a
+   wide screen would be mostly empty space. */
+.tp-tips { display: grid; gap: 0 32px; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); }
+  .tp-tip { padding: 14px 0; border-top: 1px solid var(--line); min-width: 0; overflow-wrap: anywhere; }
+  .tp-tip h4 { margin: 0 0 4px; font: 600 16px/1.4 var(--sans); }
+  .tp-tip p { margin: 0 0 4px; font-size: 14.5px; }
+  .tp-tip .examples li { border-top: 0; padding: 5px 0; }
+  .tp-wrong { color: var(--bad); font-size: 14px; }
+
+
 /* Book exercises. The first screen is the choice of exercise: five cards,
    each saying what it asks and how far it has got. Inside a sheet every
    answer is a sentence with a box under it rather than a table row — a

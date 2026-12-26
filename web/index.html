@@ -26,6 +26,7 @@
   <button data-view="warmup">Warm-up <span class="badge" id="n-warmup" hidden></span></button>
   <button data-view="quiz">Quiz</button>
   <button data-view="book">Exercises</button>
+  <button data-view="tips">Tips</button>
   <button data-view="chat">Coach</button>
   <button data-view="assistant">Assistant</button>
   <button data-view="stats">Progress</button>
@@ -247,6 +248,17 @@
     </div>
     <div id="iv-list"></div>
     <div class="error" id="iv-error" hidden></div>
+  </section>
+
+  <!-- Tips and life hacks -->
+  <section class="view" id="tips">
+    <div class="row no-print iv-tools">
+      <input id="tp-search" type="search" placeholder="Find a tip"
+             aria-label="Find a tip" autocomplete="off">
+      <select id="tp-topic" aria-label="Topic"></select>
+    </div>
+    <div class="stack" id="tp-list"></div>
+    <div class="error" id="tp-error" hidden></div>
   </section>
 
   <section class="view" id="quiz"><div class="stage" id="quiz-stage"></div></section>

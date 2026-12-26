@@ -347,6 +347,7 @@ const TITLES = {
   stats: ['Progress', 'How your practice is going and what your vocabulary is made of.'],
   verbs: ['Irregular verbs', 'Grouped by what the forms do, not by the alphabet — '
                              + 'put, cut and shut behave the same, so they sit together.'],
+  tips: ['Tips & life hacks', 'Quick checks and ready phrases for the places where it is easy to slip.'],
   book: ['Exercises', 'Pick an exercise and practise twenty words at a time.'],
   chat: ['Coach', 'Write or speak in English — the coach replies and corrects your mistakes.'],
   assistant: ['Assistant', 'Describe a task in your own words. It checks the vocabulary first '
@@ -2000,6 +2001,61 @@ loaders.verbs = async () => {
 
 $('iv-search').addEventListener('input', () => ivData && ivDraw());
 $('iv-groups').addEventListener('change', (e) => { ivGroup = e.target.value; if (ivData) ivDraw(); });
+
+// ---------- Tips ----------
+/* Short rules of thumb, written down in coach/tips.py. Same idea as the verbs:
+   everything arrives at once, and the search and the topic list narrow it here. */
+let tpData = null;
+
+function tpMatches(tip, query) {
+  return !query || [tip.title, tip.text, ...tip.examples.flatMap((x) => [x.right, x.note, x.wrong])]
+    .some((field) => field.toLowerCase().includes(query));
+}
+
+function tpExample(x) {
+  return h('li', {},
+    h('div', {class: 'en'}, x.right, ' ', speakButton(x.right)),
+    x.wrong && h('div', {class: 'tp-wrong'}, 'not ', h('s', {}, x.wrong)),
+    x.note && h('div', {class: 'uk'}, x.note));
+}
+
+function tpDraw() {
+  // Phones type a curly apostrophe, and the tips are written with a straight one
+  const query = $('tp-search').value.trim().toLowerCase().replace(/[’‘ʼ`]/g, "'");
+  const pick = $('tp-topic');
+  const found = tpData.groups.map((g) => ({...g, tips: g.tips.filter((t) => tpMatches(t, query))}));
+  const total = found.reduce((sum, g) => sum + g.tips.length, 0);
+  // A topic the search has emptied gives way to all of them, or the page would
+  // say "nothing" while the tip sits one topic over
+  const topic = found.some((g) => g.key === pick.value && g.tips.length) ? pick.value : '';
+  pick.replaceChildren(h('option', {value: ''}, `All topics (${total})`),
+    ...found.map((g) => h('option', {value: g.key, disabled: !g.tips.length},
+                          `${g.title} (${g.tips.length})`)));
+  pick.value = topic;
+
+  const shown = found.filter((g) => g.tips.length && (!topic || g.key === topic));
+  $('tp-list').replaceChildren(...(shown.length ? shown.map((g) => h('div', {class: 'card'},
+    h('h3', {class: 'sec'}, g.title),
+    h('p', {class: 'muted small'}, g.note_uk),
+    h('div', {class: 'tp-tips'}, g.tips.map((t) => h('article', {class: 'tp-tip'},
+      h('h4', {}, t.title),
+      h('p', {}, t.text),
+      t.examples.length > 0 && h('ul', {class: 'examples'}, t.examples.map(tpExample)))))))
+    : [h('div', {class: 'empty'}, 'No tip matches that. Try one word, in English or Ukrainian.')]));
+}
+
+loaders.tips = async () => {
+  if (tpData) return tpDraw();
+  showSkeleton($('tp-list'), 5);
+  try {
+    tpData = await api('/api/tips');
+    $('tp-error').hidden = true;
+    tpDraw();
+  } catch (err) { showError($('tp-error'), err); $('tp-list').replaceChildren(); }
+};
+
+$('tp-search').addEventListener('input', () => tpData && tpDraw());
+$('tp-topic').addEventListener('change', () => tpData && tpDraw());
 
 // ---------- Book exercises ----------
 /* 4000 Essential English Words, Book 1. The first screen offers the kinds of

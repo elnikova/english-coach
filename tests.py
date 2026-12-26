@@ -727,6 +727,35 @@ def test_irregular_verbs():
         db.delete_word(row["id"])
 
 
+def test_tips():
+    print("\nTips")
+    import web
+    from coach import tips
+    listing = tips.listing()
+    groups = listing["groups"]
+    every = [tip for g in groups for tip in g["tips"]]
+    check("every topic explains itself and has tips",
+          all(g["title"] and g["note_uk"] and g["tips"] for g in groups))
+    check("no topic key appears twice", len({g["key"] for g in groups}) == len(groups))
+    check("no tip appears twice", len({t["title"] for t in every}) == len(every))
+    check("every tip has a title and an explanation", all(t["title"] and t["text"] for t in every))
+    examples = [x for t in every for x in t["examples"]]
+    check("every example has its right version", all(x["right"] for x in examples))
+    check("the version to avoid differs from the right one",
+          all(x["right"] != x["wrong"] for x in examples))
+
+    server = web.ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/api/tips") as r:
+            check("the page can fetch them", json.load(r) == listing)
+    finally:
+        server.shutdown()
+        server.server_close()
+    worker = (ROOT / "web" / "sw.js").read_text(encoding="utf-8")
+    check("they are kept for offline use", "'/api/tips'" in worker)
+
+
 def test_book_exercises():
     print("\nBook exercises")
     from coach import book
@@ -1713,6 +1742,7 @@ def main():
         test_one_list_of_levels()
         test_alphabet_ignores_articles()
         test_irregular_verbs()
+        test_tips()
         test_book_exercises()
         test_book_translations()
         test_statistics_page()

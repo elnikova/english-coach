@@ -799,8 +799,8 @@ def test_book_exercises():
     kinds = {row["kind"]: row["n"] for row in stored}
     check("the book's own exercises are in the database", sum(kinds.values()) > 150,
           str(kinds))
-    check("all three kinds are there",
-          set(kinds) == {"choose", "pick2", "puzzle"}, str(set(kinds)))
+    check("every written-down kind is there",
+          set(kinds) == {"choose", "pick2", "puzzle", "domake"}, str(set(kinds)))
     bad = []
     for row in db.query("SELECT unit, kind, prompt, options, answer FROM book_exercises"):
         options = json.loads(row["options"] or "[]")
@@ -812,10 +812,44 @@ def test_book_exercises():
                 bad.append((row["unit"], str(options)))
         if row["kind"] == "puzzle" and "**" not in row["prompt"]:
             bad.append((row["unit"], row["prompt"]))
+        if row["kind"] == "domake" and row["answer"] not in options:
+            bad.append((row["unit"], row["prompt"]))
     check("every answer is one of its own options, every clue is marked",
           not bad, str(bad[:3]))
     units = {row["unit"] for row in db.query("SELECT DISTINCT unit FROM book_exercises")}
-    check("the exercises belong to real units", units <= set(book.BY_UNIT), str(units))
+    check("the exercises belong to real units, or to none",
+          units <= set(book.BY_UNIT) | {book.NO_UNIT}, str(units))
+
+    # do or make: the pairs that have to be learnt rather than worked out
+    from coach import collocations
+    pairs = collocations.DO_MAKE
+    check("there are pairs to practise", len(pairs) > 40, str(len(pairs)))
+    check("both verbs are well represented",
+          min(sum(1 for v, _, _ in pairs if v == verb) for verb in ("do", "make")) > 15)
+    check("every pair names do or make",
+          all(verb in ("do", "make") for verb, _, _ in pairs))
+    phrases = [phrase for _, phrase, _ in pairs]
+    check("no phrase is in twice", len(phrases) == len(set(phrases)),
+          str([p for p in phrases if phrases.count(p) > 1][:3]))
+    check("every pair is translated", all(uk.strip() for _, _, uk in pairs))
+    check("no phrase carries the verb already",
+          not [p for p in phrases if p.split()[0] in ("do", "make")])
+
+    drill = book.sheet("domake", size=5)
+    check("the sheet draws from the pairs", len(drill["items"]) == 5)
+    first = drill["items"][0]
+    check("the verb is the gap", first["prompt"].startswith("____ "), first["prompt"])
+    check("the choice is between the two verbs", first["options"] == ["do", "make"])
+    check("the meaning travels with the exercise, for afterwards",
+          bool(first["note"]), str(first))
+    check("the meaning is not in the question",
+          first["note"] not in first["prompt"])
+    check("they belong to no unit", all(i["unit"] == book.NO_UNIT for i in drill["items"]))
+    book.save_answer(book.NO_UNIT, "domake", first["id"], "do", "right")
+    check("an answer to a unitless exercise is kept",
+          book.overview()["kinds"]["domake"]["answered"] == 1,
+          str(book.overview()["kinds"]["domake"]))
+    db.execute("DELETE FROM book_answers WHERE kind = 'domake'")
 
     first = card("appletree", translation_uk="яблуня", definition_en="An appletree grows apples.",
                  examples=[{"en": "The appletree is tall.", "uk": "Яблуня висока."}])

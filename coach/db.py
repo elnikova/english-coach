@@ -79,17 +79,18 @@ CREATE TABLE IF NOT EXISTS activity (
 CREATE TABLE IF NOT EXISTS book_exercises (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     unit INTEGER NOT NULL,              -- unit of 4000 Essential English Words, Book 1
-    kind TEXT NOT NULL,                 -- choose | pick2 | puzzle
+    kind TEXT NOT NULL,                 -- choose | pick2 | puzzle | domake
     position INTEGER NOT NULL,          -- the order the book prints them in
     prompt TEXT NOT NULL DEFAULT '',    -- the question, or empty when the options are whole sentences
     options TEXT NOT NULL DEFAULT '[]', -- JSON list; empty for an exercise that is typed
     answer TEXT NOT NULL,               -- the right option, or the word, or two words as JSON
+    note TEXT NOT NULL DEFAULT '',      -- shown once the answer is in, never before
     UNIQUE (unit, kind, position)
 );
 CREATE TABLE IF NOT EXISTS book_answers (
     item TEXT PRIMARY KEY,              -- g<word id> | c<word id> | x<exercise id>
     unit INTEGER NOT NULL,
-    kind TEXT NOT NULL,                 -- gap | clue | choose | pick2 | puzzle
+    kind TEXT NOT NULL,                 -- gap | clue | choose | pick2 | puzzle | domake
     typed TEXT NOT NULL DEFAULT '',     -- what she answered, kept so the sheet reads the same tomorrow
     state TEXT NOT NULL,                -- right | wrong | shown
     at TEXT DEFAULT (datetime('now', 'localtime'))
@@ -152,6 +153,10 @@ def init() -> None:
     with closing(connect()) as conn, conn:
         conn.executescript(SCHEMA)
         # Migration for databases made before the forms column existed
+        exercise_columns = {row["name"] for row in
+                            conn.execute("PRAGMA table_info(book_exercises)")}
+        if "note" not in exercise_columns:
+            conn.execute("ALTER TABLE book_exercises ADD COLUMN note TEXT NOT NULL DEFAULT ''")
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(words)")}
         if "forms" not in columns:
             conn.execute("ALTER TABLE words ADD COLUMN forms TEXT DEFAULT ''")

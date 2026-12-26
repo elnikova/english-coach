@@ -18,7 +18,7 @@ import json
 import random
 import re
 
-from coach import book_data, db, irregular
+from coach import book_data, collocations, db, irregular
 
 UNITS = []
 
@@ -99,9 +99,13 @@ def _mask(text: str, term: str) -> str:
     return _pattern(term).sub("____", text)
 
 
-KINDS = ("gap", "clue", "choose", "pick2", "puzzle")
+KINDS = ("gap", "clue", "choose", "pick2", "puzzle", "domake")
 GENERATED = ("gap", "clue")        # built from the cards every time they are asked for
-STORED = ("choose", "pick2", "puzzle")   # the book's own, which no card can produce
+STORED = ("choose", "pick2", "puzzle", "domake")   # written down, not derived from a card
+
+# Everything here is held in one table, and a row says which unit of the book
+# it came from. The do/make pairs come from no unit, so they are filed under 0.
+NO_UNIT = 0
 
 
 def _key(unit: int, kind: str, position: int) -> str:
@@ -115,26 +119,28 @@ def seed() -> int:
     Cheap and idempotent: it runs when the count no longer matches."""
     rows = []
     for unit, stem, options, right in book_data.CHOOSE:
-        rows.append((unit, "choose", stem, options, options[right]))
+        rows.append((unit, "choose", stem, options, options[right], ""))
     for unit, words, pair in book_data.PICK2:
         rows.append((unit, "pick2", book_data.PICK2_ASKS.get(unit, "Which two belong together?"),
-                     words, list(pair)))
+                     words, list(pair), ""))
     for unit, sentence, answer in book_data.PUZZLE:
-        rows.append((unit, "puzzle", sentence, [], answer))
+        rows.append((unit, "puzzle", sentence, [], answer, ""))
+    for verb, phrase, uk in collocations.DO_MAKE:
+        rows.append((NO_UNIT, "domake", f"____ {phrase}", ["do", "make"], verb, uk))
 
     have = db.query("SELECT COUNT(*) n FROM book_exercises")[0]["n"]
     if have == len(rows):
         return 0
     db.execute("DELETE FROM book_exercises")
     position = {}
-    for unit, kind, prompt, options, answer in rows:
+    for unit, kind, prompt, options, answer, note in rows:
         position[(unit, kind)] = position.get((unit, kind), 0) + 1
         db.execute(
-            "INSERT INTO book_exercises (unit, kind, position, prompt, options, answer) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO book_exercises (unit, kind, position, prompt, options, answer, note) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (unit, kind, position[(unit, kind)], prompt,
              json.dumps(options, ensure_ascii=False),
-             json.dumps(answer, ensure_ascii=False) if kind == "pick2" else answer))
+             json.dumps(answer, ensure_ascii=False) if kind == "pick2" else answer, note))
     return len(rows)
 
 
@@ -172,9 +178,10 @@ def _stored(kind: str) -> list[dict]:
     """The book's own exercises of one kind, as they were read off the page."""
     return [{"id": _key(row["unit"], kind, row["position"]), "unit": row["unit"],
              "prompt": row["prompt"], "options": json.loads(row["options"] or "[]"),
-             "answer": json.loads(row["answer"]) if kind == "pick2" else row["answer"]}
+             "answer": json.loads(row["answer"]) if kind == "pick2" else row["answer"],
+             "note": row["note"]}
             for row in db.query(
-                "SELECT unit, position, prompt, options, answer FROM book_exercises "
+                "SELECT unit, position, prompt, options, answer, note FROM book_exercises "
                 "WHERE kind = ? ORDER BY unit, position", (kind,))]
 
 
@@ -230,7 +237,7 @@ def sheet(kind: str, size: int = SHEET) -> dict:
 def save_answer(number: int, kind: str, item: str, typed: str, state: str) -> None:
     """Keep one answer. Answering again replaces it, so a second time through
     is a fresh result rather than a second row."""
-    if number not in BY_UNIT:
+    if number != NO_UNIT and number not in BY_UNIT:
         raise KeyError(number)
     if kind not in KINDS or state not in ("right", "wrong", "shown"):
         raise ValueError(kind if kind not in KINDS else state)

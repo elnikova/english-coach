@@ -2074,6 +2074,7 @@ const BK_DRILLS = {
   choose: ['Choose', 'Pick the answer that makes sense.'],
   pick2: ['Find the pair', 'Two of the four go together the way the question says.'],
   puzzle: ['One word for it', 'Replace the words in bold with one word.'],
+  domake: ['do or make', 'Which verb goes with the phrase. Nothing decides it but habit.'],
 };
 
 const bkSame = (given, wanted) => {
@@ -2180,6 +2181,7 @@ function bkPicked(item) {
   const chosen = new Set();
   const buttons = [];
   const verdict = h('span', {class: 'bk-verdict'});
+  const note = h('span', {class: 'bk-uk'});
   const answers = two ? item.answer : [item.answer];
 
   function settle(state, typed) {
@@ -2193,6 +2195,7 @@ function bkPicked(item) {
     }
     verdict.replaceChildren(state === 'right' ? '✓'
       : h('span', {}, '✗ ', h('b', {}, answers.join(two ? ' · ' : ''))));
+    note.textContent = item.note || '';
     if (!item.given || item.given.state !== state) bkKeep(item, state, typed);
   }
   const pick = (value) => {
@@ -2218,8 +2221,10 @@ function bkPicked(item) {
     buttons.push(button);
   }
   if (item.prompt) row.append(h('p', {class: 'bk-prompt'}, item.prompt));
-  row.append(h('div', {class: 'bk-options' + (two ? ' bk-two' : '')}, ...buttons),
-    h('div', {class: 'bk-answer'}, verdict));
+  // Whole sentences need a line each; two short words sit side by side.
+  const short = item.options.every((o) => o.length < 14);
+  row.append(h('div', {class: 'bk-options' + (two || short ? ' bk-two' : '')}, ...buttons),
+    h('div', {class: 'bk-answer'}, verdict, note));
   if (item.given) {
     for (const value of (item.given.typed || '').split(', ')) {
       if (value) chosen.add(value);
@@ -2282,7 +2287,7 @@ function bkDrawSheet() {
           'data-word': w, 'aria-pressed': String(crossed.has(w)),
           title: 'Cross out', onclick: () => bkCross(w)}, w)))));
   }
-  const draw = (bkDrill === 'choose' || bkDrill === 'pick2') ? bkPicked : bkTyped;
+  const draw = ['choose', 'pick2', 'domake'].includes(bkDrill) ? bkPicked : bkTyped;
   blocks.push(items.length
     ? h('div', {class: 'card'}, h('div', {class: 'bk-rows'}, ...items.map(draw)))
     : h('div', {class: 'empty'}, 'Nothing to practise here yet.'));

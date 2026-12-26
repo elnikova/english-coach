@@ -944,12 +944,17 @@ function revealWord(term) {
   $('f-status').value = 'all';  // the word may already be marked learned
   wordPos = ''; wordLetter = '';
   renderWords();
+  focusWord(term);
+}
+/** Open the word's card in the list as it is filtered now; false when the filters hide it. */
+function focusWord(term) {
   const card = $('words-list').querySelector(`[data-term="${CSS.escape(String(term).toLowerCase())}"]`);
-  if (!card) return;
+  if (!card) return false;
   $('words-list').querySelectorAll('.word[open]').forEach((d) => { if (d !== card) d.open = false; });
   card.open = true;
   card.scrollIntoView({block: 'center', behavior: 'smooth'});
   card.classList.remove('flash'); void card.offsetWidth; card.classList.add('flash');
+  return true;
 }
 /** Jump to a related word: if it is not in the vocabulary yet, make the card first. */
 async function goToRelative(term, chip) {
@@ -1189,6 +1194,7 @@ const wordsSummary = () => {
 const applyWordsPanel = setupFilterPanel('w-panel', 'w-ftoggle', wordsSummary);
 
 function renderWords() {
+  $('w-note').textContent = '';   // it may speak of filters that have just changed
   const q = $('f-search').value.trim().toLowerCase(), cat = $('f-category').value, lvl = $('f-level').value;
   const col = $('f-collection').value;
   // Learned words stay in the database but are hidden by default
@@ -1336,9 +1342,17 @@ $('word-form').addEventListener('submit', async (e) => {
     const r = await api('/api/words', {body: {term}});
     $('w-term').value = '';
     await loaders.words();
-    revealWord(r.term);
-    $('w-note').textContent = r.existed ? `“${r.term}” was already in your vocabulary`
+    // The filters stay as they were; a card they hide is offered, not forced into view
+    const visible = focusWord(r.term);
+    const text = r.existed ? `“${r.term}” was already in your vocabulary`
+      : !visible ? `“${r.term}” added`
       : (r.added || []).length ? `Also added: ${r.added.join(', ')}` : '';
+    // Not in the list at all: the word is saved, but the list could not be reloaded
+    const hidden = !visible && !!findWord(r.term);
+    $('w-note').replaceChildren(visible ? text
+      : text + (hidden ? ', but the current filters hide it. ' : ', but the list could not be refreshed.'),
+      ...(!hidden ? [] : [h('button', {class: 'btn link sm', type: 'button',
+                                       onclick: () => revealWord(r.term)}, 'Show it')]));
   } catch (err) { showError($('w-error'), err); }
   finally { $('w-submit').disabled = false; $('w-submit').textContent = 'Add card'; }
 });

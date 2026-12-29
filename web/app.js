@@ -942,7 +942,13 @@ function posGroup(w) {
   return 'other';
 }
 const posLabel = (key) => (POS_GROUPS.find(([k]) => k === key) || [, 'Other'])[1];
-let allWords = [], wordPos = '', wordLetter = '';
+/* There is no "All" among the letters: ten thousand cards on one page is too
+   many to draw or to read. The list opens on A. A search is the exception: it
+   looks under every letter, and foundLetter can narrow what it found. One that
+   finds too much stays under one letter too: "ти" alone is in four thousand. */
+const MAX_FOUND = 500;
+const looksEverywhere = (query, found) => !!query && found <= MAX_FOUND;
+let allWords = [], wordPos = '', wordLetter = 'A', foundLetter = '';
 /* An article is not what a phrase is filed under: "a bit" belongs with B next
    to "bite", "the former" with F. The server's term_key drops the article the
    same way, so the two agree on where a card sits. */
@@ -955,6 +961,23 @@ const firstLetter = (w) => {
   const c = name[0] ? name[0].toUpperCase() : '#';
   return LETTERS.includes(c) ? c : '#';
 };
+/** The letter to show, given the letters that have cards; '' means all of them (a search). */
+function letterToShow(used, searching) {
+  if (searching) return used.has(foundLetter) ? foundLetter : '';
+  // Other filters can empty the chosen letter. The first one with cards is
+  // shown meanwhile, and the choice is kept for when the filters are cleared.
+  return used.has(wordLetter) ? wordLetter
+    : [...LETTERS, '#'].find((c) => used.has(c)) || wordLetter;
+}
+/** The line above the cards: how many passed the filters, and how many of them are here. */
+function countLine(shown, total, letter, query) {
+  if (!total) return '';
+  const cards = `${total} ${total === 1 ? 'card' : 'cards'}`;
+  if (shown === total) return cards;
+  const hint = looksEverywhere(query, total) ? ` · click ${letter} again to see them all`
+    : query ? ' · pick a letter or type more' : '';
+  return `${shown} of ${cards}, under ${letter}${hint}`;
+}
 const findWord = (term) => allWords.find((w) => w.term.toLowerCase() === String(term).toLowerCase());
 function fillFilters() {
   const fill = (select, first, values) => {
@@ -1041,9 +1064,18 @@ function refreshCard(node, w) {
 function revealWord(term) {
   $('f-search').value = ''; $('f-category').value = ''; $('f-level').value = ''; $('f-collection').value = '';
   $('f-status').value = 'all';  // the word may already be marked learned
-  wordPos = ''; wordLetter = '';
+  wordPos = '';
+  turnToWord(term);
+}
+/** Turn to the word's letter and open its card; false when another filter hides it. */
+function turnToWord(term) {
+  const before = [wordLetter, foundLetter];
+  wordLetter = firstLetter(findWord(term) || {term}); foundLetter = '';
   renderWords();
-  focusWord(term);
+  if (focusWord(term)) return true;
+  [wordLetter, foundLetter] = before;
+  renderWords();
+  return false;
 }
 /** Open the word's card in the list as it is filtered now; false when the filters hide it. */
 function focusWord(term) {
@@ -1278,7 +1310,7 @@ const wordsSummary = () => {
   const parts = [
     status === 'learned' ? 'Learned' : status === 'all' ? 'All' : '',
     named('f-category'), named('f-level'), named('f-collection'),
-    wordPos ? posLabel(wordPos) : '', wordLetter,
+    wordPos ? posLabel(wordPos) : '', ($('f-alpha').querySelector('.on') || {}).textContent,
   ].filter(Boolean);
   return parts.length ? 'Filters · ' + parts.join(' · ') : 'Filters';
 };
@@ -1306,11 +1338,17 @@ function renderWords() {
       ...POS_GROUPS.filter(([key]) => counts[key]).map(([key, label]) => [key, label, counts[key]])],
     wordPos, (value) => { wordPos = value; renderWords(); });
   const used = new Set(base.map(firstLetter));
-  if (wordLetter && !used.has(wordLetter)) wordLetter = '';
-  segment($('f-alpha'), [['', 'All', base.length],
-      ...LETTERS.map((c) => [c, c, null, !used.has(c)]), ...(used.has('#') ? [['#', '#']] : [])],
-    wordLetter, (value) => { wordLetter = value; renderWords(); });
-  const shown = base.filter((w) => !wordLetter || firstLetter(w) === wordLetter);
+  const wide = looksEverywhere(q, base.length);
+  const letter = letterToShow(used, wide);
+  segment($('f-alpha'), [...LETTERS.map((c) => [c, c, null, !used.has(c)]),
+                         ...(used.has('#') ? [['#', '#']] : [])],
+    letter, (value) => {
+      if (wide) foundLetter = value === letter ? '' : value;   // a second click: every match again
+      else wordLetter = value;
+      renderWords();
+    });
+  const shown = base.filter((w) => !letter || firstLetter(w) === letter);
+  $('w-count').textContent = countLine(shown.length, base.length, letter, q);
   applyWordsPanel();   // the collapsed panel shows which filters are in force
   $('words-list').replaceChildren(...shown.map(wordCard));
   if (!shown.length) $('words-list').append(h('div', {class: 'empty', style: 'grid-column:1/-1'},
@@ -1415,12 +1453,14 @@ loaders.words = async () => {
     if (!$('cat-panel').hidden) renderCategories();
   } catch (err) {
     // A separate error state: otherwise a server failure looks like an empty vocabulary
+    $('w-count').textContent = '';
     $('words-list').replaceChildren(h('div', {class: 'empty', style: 'grid-column:1/-1'},
       h('div', null, errorText(err)),
       h('button', {class: 'btn', type: 'button', style: 'margin-top:12px',
         onclick: () => loaders.words()}, 'Try again')));
   } finally { $('words-list').removeAttribute('aria-busy'); }
 };
+$('f-search').addEventListener('input', () => { foundLetter = ''; });   // a new search starts wide
 ['f-search', 'f-category', 'f-level', 'f-collection', 'f-status']
   .forEach((id) => $(id).addEventListener('input', renderWords));
 $('word-form').addEventListener('submit', async (e) => {
@@ -1433,8 +1473,9 @@ $('word-form').addEventListener('submit', async (e) => {
     const r = await api('/api/words', {body: {term}});
     $('w-term').value = '';
     await loaders.words();
-    // The filters stay as they were; a card they hide is offered, not forced into view
-    const visible = focusWord(r.term);
+    // The list turns to the card's letter. The other filters stay as they were;
+    // a card they hide is offered, not forced into view
+    const visible = focusWord(r.term) || (!!findWord(r.term) && turnToWord(r.term));
     const text = r.existed ? `“${r.term}” was already in your vocabulary` : visible ? '' : `“${r.term}” added`;
     // Not in the list at all: the word is saved, but the list could not be reloaded
     const hidden = !visible && !!findWord(r.term);

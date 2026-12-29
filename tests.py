@@ -1080,6 +1080,76 @@ def test_alphabet_ignores_articles():
             db.delete_word(row["id"])
 
 
+def test_vocabulary_letters():
+    """Which letter the vocabulary shows, run as it is in the page."""
+    print("\nOne letter of the vocabulary at a time")
+    import shutil
+    import subprocess
+    node = shutil.which("node")
+    if not node:
+        print("  skip node is not installed")
+        return
+    page = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    code = (page[page.index("const LETTERS ="):page.index("const POS_GROUPS =")]
+            + page[page.index("const MAX_FOUND ="):page.index("const findWord =")]
+            + page[page.index("/** Clear the filters, open"):page.index("/** Open the word's card in the list")])
+    script = code + """
+const fields = {}, $ = (id) => (fields[id] = fields[id] || {});
+const findWord = (term) => allWords.find((w) => w.term === term);
+const show = (letters, searching) => letterToShow(new Set(letters), searching);
+const out = {};
+out.first = show('ABZ', false);
+out.search = show('AFMT', true);
+foundLetter = 'M'; out.narrowed = show('AFMT', true); out.gone = show('AF', true);
+wordLetter = 'Z'; out.picked = show('ABZ', false); out.emptied = show('CB', false);
+out.back = show('ABZ', false); out.symbols = show('#', false); out.nothing = show('', false);
+out.wide = [looksEverywhere('mos', 15), looksEverywhere('x', 500), looksEverywhere('ти', 501), looksEverywhere('', 15)];
+out.counts = [countLine(15, 15, '', 'mos'), countLine(10, 15, 'M', 'mos'),
+              countLine(659, 10351, 'A', ''), countLine(1, 1, 'A', ''), countLine(0, 0, 'A', ''),
+              countLine(94, 1398, 'A', 'in')];
+
+// The list itself is stubbed: a card is there when its letter is on and nothing hides it
+let hidden = false, drawn = '';
+globalThis.renderWords = () => { drawn = foundLetter || wordLetter; };
+globalThis.focusWord = (term) => !hidden && firstLetter({term}) === drawn;
+allWords = [{term: 'a bit'}, {term: 'mosque'}];
+wordLetter = 'T'; foundLetter = 'F'; out.turned = [turnToWord('mosque'), wordLetter, foundLetter];
+turnToWord('a bit'); out.article = wordLetter;
+hidden = true; wordLetter = 'T'; foundLetter = 'F';
+out.hidden = [turnToWord('mosque'), wordLetter, foundLetter, drawn];
+hidden = false; wordPos = 'verb'; $('f-search').value = 'xyz'; $('f-status').value = 'study';
+revealWord('mosque'); out.revealed = [wordLetter, foundLetter, wordPos, $('f-search').value, $('f-status').value];
+console.log(JSON.stringify(out));
+"""
+    run = subprocess.run([node, "-"], input=script, capture_output=True, text=True,
+                         encoding="utf-8", timeout=30)
+    check("the letters run outside the page", run.returncode == 0, run.stderr[-600:])
+    if run.returncode:
+        return
+    out = json.loads(run.stdout)
+    check("the vocabulary opens on A", out["first"] == "A", str(out))
+    check("a search looks under every letter", out["search"] == "", str(out))
+    check("and can be narrowed to one", out["narrowed"] == "M" and out["gone"] == "", str(out))
+    check("a letter that was picked stays", out["picked"] == "Z", str(out))
+    check("when filters empty it, the first letter with cards is shown", out["emptied"] == "B", str(out))
+    check("and the pick comes back with them", out["back"] == "Z", str(out))
+    check("cards under no letter can still be reached", out["symbols"] == "#", str(out))
+    check("an empty list keeps the pick", out["nothing"] == "Z", str(out))
+    check("a search that finds up to 500 cards shows them all, a bigger one does not",
+          out["wide"] == [True, True, False, False], str(out["wide"]))
+    check("the line above the cards counts them", out["counts"][0] == "15 cards"
+          and out["counts"][2:5] == ["659 of 10351 cards, under A", "1 card", ""], str(out["counts"]))
+    check("and says how to widen a narrowed search",
+          out["counts"][1] == "10 of 15 cards, under M · click M again to see them all", str(out["counts"]))
+    check("and what to do when a search finds too much",
+          out["counts"][5] == "94 of 1398 cards, under A · pick a letter or type more", str(out["counts"]))
+    check("the list turns to a word's letter", out["turned"] == [True, "M", ""], str(out))
+    check("reading past the article", out["article"] == "B", str(out))
+    check("and turns back when another filter hides the word",
+          out["hidden"] == [False, "T", "F", "F"], str(out))
+    check("showing a word clears every filter", out["revealed"] == ["M", "", "", "", "all"], str(out))
+
+
 def test_irregular_verbs():
     print("\nIrregular verbs")
     from coach import irregular
@@ -2271,6 +2341,7 @@ def main():
         test_import()
         test_one_list_of_levels()
         test_alphabet_ignores_articles()
+        test_vocabulary_letters()
         test_irregular_verbs()
         test_tips()
         test_book_exercises()

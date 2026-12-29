@@ -4,7 +4,8 @@ import json
 import os
 import secrets
 import sqlite3
-from contextlib import closing
+import threading
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -695,13 +696,52 @@ def _list(value) -> list:
     return value if isinstance(value, list) else []
 
 
+_shared = threading.local()     # the connection session() keeps for this thread
+
+
+@contextmanager
+def session():
+    """Let every query() and execute() of this thread share one connection.
+
+    Opening a database means reading its schema again, which takes far longer
+    than most of the queries. One request makes a dozen of them, so it opens
+    the file once — and only when it gets to the first query. Each execute()
+    is still a transaction of its own.
+    """
+    if getattr(_shared, "on", False):
+        yield                       # already inside one
+        return
+    _shared.on, _shared.conn, _shared.db = True, None, None
+    try:
+        yield
+    finally:
+        conn, _shared.on, _shared.conn = _shared.conn, False, None
+        if conn is not None:
+            conn.close()
+
+
+@contextmanager
+def _connection():
+    """The session's connection, or one just for this call outside a session."""
+    if not getattr(_shared, "on", False):
+        with closing(connect()) as conn:
+            yield conn
+        return
+    if _shared.conn is not None and _shared.db != DB:   # use() moved to another file
+        _shared.conn.close()
+        _shared.conn = None
+    if _shared.conn is None:
+        _shared.conn, _shared.db = connect(), DB
+    yield _shared.conn
+
+
 def query(sql: str, params: tuple = ()) -> list[dict]:
-    with closing(connect()) as conn:
+    with _connection() as conn:
         return [dict(row) for row in conn.execute(sql, params)]
 
 
 def execute(sql: str, params: tuple = ()) -> int:
-    with closing(connect()) as conn, conn:
+    with _connection() as conn, conn:
         return conn.execute(sql, params).lastrowid
 
 
@@ -836,10 +876,17 @@ def _word(row: dict) -> dict:
     return row
 
 
+FEW_WORDS = 500     # up to here memberships are looked up by word, not all read
+
+
 def _with_collections(rows: list[dict]) -> list[dict]:
     """Add to every word the ids of the collections it belongs to."""
     members: dict[int, list[int]] = {}
-    for row in query("SELECT word_id, collection_id FROM word_collections"):
+    sql, ids = "SELECT word_id, collection_id FROM word_collections", ()
+    if len(rows) <= FEW_WORDS:
+        ids = tuple(row["id"] for row in rows)
+        sql += f" WHERE word_id IN ({','.join('?' * len(ids))})"
+    for row in query(sql, ids):
         members.setdefault(row["word_id"], []).append(row["collection_id"])
     for row in rows:
         row["collections"] = members.get(row["id"], [])
@@ -848,6 +895,15 @@ def _with_collections(rows: list[dict]) -> list[dict]:
 
 def list_words() -> list[dict]:
     return _with_collections([_word(r) for r in query("SELECT * FROM words ORDER BY id DESC")])
+
+
+def random_words(limit: int, complete_only: bool = False) -> list[dict]:
+    """Some cards with a translation, drawn at random — enough to make a quiz
+    from without reading the whole vocabulary."""
+    where = "w.translation <> ''" + (f" AND {COMPLETE}" if complete_only else "")
+    return [_word(r) for r in query(
+        "SELECT * FROM words WHERE id IN (SELECT w.id FROM words w"
+        f" WHERE {where} ORDER BY RANDOM() LIMIT ?)", (int(limit),))]
 
 
 def delete_word(word_id: int) -> str | None:

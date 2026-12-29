@@ -978,6 +978,26 @@ function countLine(shown, total, letter, query) {
     : query ? ' · pick a letter or type more' : '';
   return `${shown} of ${cards}, under ${letter}${hint}`;
 }
+/* A search also reads the inside of the cards: the definition, the examples and
+   her note. Those cards come after the ones whose word or translation matched,
+   under a line of their own, or "run" would drown in every sentence that has it.
+   Two letters are in nearly every sentence, so the inside is read from three on. */
+const INSIDE_FROM = 3, MAX_INSIDE = 100;
+const matchesWord = (w, q) => !q || w.term.toLowerCase().includes(q)
+  || (w.translation || '').toLowerCase().includes(q);
+// An imported file can hold examples of any shape; one odd card must not stop the search
+const matchesInside = (w, q) => q.length >= INSIDE_FROM
+  && [w.definition, w.note, ...(Array.isArray(w.examples) ? w.examples : []).flatMap((e) => [e?.en, e?.uk])]
+    .some((text) => String(text || '').toLowerCase().includes(q));
+/** The line above the cards that matched only inside: how many are here, out of
+    how many. wide: the list shows every letter unless one was clicked. */
+function insideLine(count, total, letter, wide) {
+  const cards = `${total} ${total === 1 ? 'card' : 'cards'}`;
+  return 'In definitions, examples and notes: '
+    + (count === total ? cards : `${count} of ${cards}, under ${letter}`)
+    + (count !== total && wide ? ` · click ${letter} again to see them all` : '')
+    + (count > MAX_INSIDE ? ` · the first ${MAX_INSIDE} are here, type more to narrow it` : '');
+}
 const findWord = (term) => allWords.find((w) => w.term.toLowerCase() === String(term).toLowerCase());
 function fillFilters() {
   const fill = (select, first, values) => {
@@ -1056,7 +1076,7 @@ function collectionsBlock(w) {
 function refreshCard(node, w) {
   if (!node) return null;
   const fresh = wordCard(w);
-  fresh.open = node.open;
+  if (node.open) fresh.openCard();
   node.replaceWith(fresh);
   return fresh;
 }
@@ -1082,7 +1102,7 @@ function focusWord(term) {
   const card = $('words-list').querySelector(`[data-term="${CSS.escape(String(term).toLowerCase())}"]`);
   if (!card) return false;
   $('words-list').querySelectorAll('.word[open]').forEach((d) => { if (d !== card) d.open = false; });
-  card.open = true;
+  card.openCard();
   card.scrollIntoView({block: 'center', behavior: 'smooth'});
   card.classList.remove('flash'); void card.offsetWidth; card.classList.add('flash');
   return true;
@@ -1202,18 +1222,9 @@ function wordCard(w) {
         refreshCard(node, w);     // the learned chip and the button label both change
       } catch (err) { learnedToggle.disabled = false; showError($('w-error'), err); }
     }}, w.learned ? 'Back to study' : 'Mark as learned');
-  return h('details', {class: 'card word', 'data-term': w.term.toLowerCase()},
-    h('summary', null,
-      h('div', {class: 'w-head'},
-        h('div', {class: 'w-line'}, termEditor(w),
-          // w.learned arrives as a number: 0 && … gives 0, and the zero used to show as text
-          w.learned ? h('span', {class: 'chip done', title: 'Learned: not shown in reviews'}, 'learned') : null,
-          partial && h('span', {class: 'chip partial',
-            title: 'Short card: open it and press “Complete this card” to add examples'}, 'to complete')),
-        // The translation right in the list: otherwise every word has to be opened
-        w.translation ? h('div', {class: 'w-tr', title: w.translation}, w.translation) : null),
-      h('div', {class: 'w-marks'}, starButton(w), speakButton(() => w.term))),
-    h('div', {class: 'body'},
+  /* The inside of a card is built when it is first opened. It is ten times the
+     size of the line in the list, and a letter can hold over a thousand cards. */
+  const body = () => h('div', {class: 'body'},
       h('div', {class: 'meta'},
         h('div', null, h('span', {class: 'ipa'}, w.transcription), ' ',
           h('span', {class: 'pos'}, w.part_of_speech)),
@@ -1236,7 +1247,21 @@ function wordCard(w) {
             } catch (err) { e.target.disabled = false; showError($('w-error'), err); }
           }}, 'Delete card')),
         collectionsBlock(w)),
-      h('div', {class: 'ex'}, h('span', {class: 'label'}, 'Examples'), exampleBox(w))));
+      h('div', {class: 'ex'}, h('span', {class: 'label'}, 'Examples'), exampleBox(w)));
+  const node = h('details', {class: 'card word', 'data-term': w.term.toLowerCase(), ontoggle: () => fill()},
+    h('summary', {onclick: () => fill()},
+      h('div', {class: 'w-head'},
+        h('div', {class: 'w-line'}, termEditor(w),
+          // w.learned arrives as a number: 0 && … gives 0, and the zero used to show as text
+          w.learned ? h('span', {class: 'chip done', title: 'Learned: not shown in reviews'}, 'learned') : null,
+          partial && h('span', {class: 'chip partial',
+            title: 'Short card: open it and press “Complete this card” to add examples'}, 'to complete')),
+        // The translation right in the list: otherwise every word has to be opened
+        w.translation ? h('div', {class: 'w-tr', title: w.translation}, w.translation) : null),
+      h('div', {class: 'w-marks'}, starButton(w), speakButton(() => w.term))));
+  const fill = () => { if (node.children.length === 1) node.append(body()); };
+  node.openCard = () => { fill(); node.open = true; };
+  return node;
 }
 /** The card's examples; the form for your own example opens on a button. */
 function exampleBox(w) {
@@ -1327,18 +1352,19 @@ function renderWords() {
     h('option', {value: 'study', selected: status === 'study'}, `In study (${allWords.length - learned})`),
     h('option', {value: 'learned', selected: status === 'learned'}, `Learned (${learned})`),
     h('option', {value: 'all', selected: status === 'all'}, `All (${allWords.length})`));
-  const base = allWords.filter((w) => (!wordPos || posGroup(w) === wordPos) &&
+  const passed = allWords.filter((w) => (!wordPos || posGroup(w) === wordPos) &&
     (status === 'all' || (status === 'learned' ? w.learned : !w.learned)) &&
     (!cat || w.category === cat) && (!lvl || w.level === lvl) &&
-    (!col || (w.collections || []).includes(Number(col))) &&
-    (!q || w.term.toLowerCase().includes(q) || w.translation.toLowerCase().includes(q)));
+    (!col || (w.collections || []).includes(Number(col))));
+  const base = passed.filter((w) => matchesWord(w, q));
+  const inside = passed.filter((w) => !matchesWord(w, q) && matchesInside(w, q));
   const counts = {};
   for (const w of allWords) counts[posGroup(w)] = (counts[posGroup(w)] || 0) + 1;
   segment($('f-pos'), [['', 'All', allWords.length],
       ...POS_GROUPS.filter(([key]) => counts[key]).map(([key, label]) => [key, label, counts[key]])],
     wordPos, (value) => { wordPos = value; renderWords(); });
-  const used = new Set(base.map(firstLetter));
   const wide = looksEverywhere(q, base.length);
+  const used = new Set((wide ? [...base, ...inside] : base).map(firstLetter));
   const letter = letterToShow(used, wide);
   segment($('f-alpha'), [...LETTERS.map((c) => [c, c, null, !used.has(c)]),
                          ...(used.has('#') ? [['#', '#']] : [])],
@@ -1347,11 +1373,15 @@ function renderWords() {
       else wordLetter = value;
       renderWords();
     });
-  const shown = base.filter((w) => !letter || firstLetter(w) === letter);
+  const here = (w) => !letter || firstLetter(w) === letter;
+  const shown = base.filter(here), within = inside.filter(here);
   $('w-count').textContent = countLine(shown.length, base.length, letter, q);
   applyWordsPanel();   // the collapsed panel shows which filters are in force
   $('words-list').replaceChildren(...shown.map(wordCard));
-  if (!shown.length) $('words-list').append(h('div', {class: 'empty', style: 'grid-column:1/-1'},
+  if (inside.length) $('words-list').append(
+    h('div', {class: 'muted small', style: 'grid-column:1/-1;margin-top:8px'}, insideLine(within.length, inside.length, letter, wide)),
+    ...within.slice(0, MAX_INSIDE).map(wordCard));
+  if (!shown.length && !within.length) $('words-list').append(h('div', {class: 'empty', style: 'grid-column:1/-1'},
     allWords.length ? 'Nothing matches these filters.'
                     : 'Your vocabulary is empty. Add a word above, or create a lesson on the Upload page.'));
 }
@@ -1847,8 +1877,9 @@ loaders.review = async () => {
     return sides.get(w.id);
   };
 
+  // The counters change when a card is dealt with, not when one is looked at
+  const next = () => { refreshStats(); show(); };
   function show() {
-    refreshStats();
     drawPostponed();
     if (!cards.length) {
       reviewActions = null;
@@ -1889,7 +1920,7 @@ loaders.review = async () => {
       try { await api('/api/review/' + w.id, {body: {learned: true}}); }
       catch (err) { return showError($('rv-postponed-text'), err); }
       cards.splice(index, 1); done++;
-      show();
+      next();
     };
     // In the Learned deck it is the other way round: the word goes back to study.
     const relearn = async () => {
@@ -1897,7 +1928,7 @@ loaders.review = async () => {
       try { await api('/api/words/' + w.id, {body: {learned: false}}); }
       catch (err) { return showError($('rv-postponed-text'), err); }
       cards.splice(index, 1); done++;
-      show();
+      next();
     };
     // Later is the person's decision, not automation: the card leaves the queue
     // for a few days and comes back by itself. Flipping postpones nothing.
@@ -1906,7 +1937,7 @@ loaders.review = async () => {
       try { await api('/api/review/' + w.id, {body: {postpone: true}}); }
       catch (err) { return showError($('rv-postponed-text'), err); }
       cards.splice(index, 1); postponed++;
-      show();
+      next();
     };
     const corner = (label, title, action, extra) =>
       h('button', {class: 'btn sm ' + extra, type: 'button', title, onclick: action}, label);
@@ -1954,7 +1985,7 @@ loaders.review = async () => {
       helpTip([[['Space'], 'show answer'], [['1'], browsing ? 'back to study' : 'learned'],
                ...(browsing ? [] : [[['2'], 'later']]), [['←', '→'], 'flip through']]));
   }
-  show();
+  next();
 };
 
 // ---------- Statistics ----------

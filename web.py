@@ -1,6 +1,7 @@
 """English Coach — the admin panel in a browser. Run it with: python web.py"""
 
 import base64
+import functools
 import gzip
 import ipaddress
 import json
@@ -578,9 +579,23 @@ def progress(_=None):
             "today": db.today_progress()}
 
 
+QUIZ_POOL = 200      # cards drawn for one quiz: its ten questions and the wrong options
+QUIZ_SIZE = 10
+
+
 def quiz(params):
+    kind = params.get("kind", "choice")
+    pool = db.random_words(QUIZ_POOL, complete_only=kind == "gap")
     try:
-        return {"questions": build_quiz(db.list_words(), params.get("kind", "choice"))}
+        questions = build_quiz(pool, kind, QUIZ_SIZE)
+    except ValueError:
+        questions = []
+    if len(questions) == QUIZ_SIZE:
+        return {"questions": questions}
+    # A small vocabulary, or an unlucky draw: look through all of it before
+    # settling for a shorter quiz or saying there are too few words
+    try:
+        return {"questions": build_quiz(db.list_words(), kind, QUIZ_SIZE)}
     except ValueError as error:
         raise ApiError(400, str(error)) from None
 
@@ -603,6 +618,15 @@ p{margin:0;color:#6b7280;font-size:14px}</style>
 </form>
 </html>
 """
+
+
+def one_connection(method):
+    """Answer a request over a single database connection."""
+    @functools.wraps(method)
+    def wrapped(self):
+        with db.session():
+            return method(self)
+    return wrapped
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -658,6 +682,7 @@ class Handler(BaseHTTPRequestHandler):
         morsel = SimpleCookie(self.headers.get("Cookie") or "").get(COOKIE_NAME)
         return bool(morsel and secrets.compare_digest(morsel.value.encode(), TOKEN.encode()))
 
+    @one_connection
     def do_GET(self):
         if not self._allowed():
             return
@@ -716,6 +741,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._export()
         self._api(lambda: self._get(path, params))
 
+    @one_connection
     def do_POST(self):
         if not self._allowed():
             return
@@ -727,6 +753,7 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         self._api(lambda: self._post(self.path, _body(raw)))
 
+    @one_connection
     def do_DELETE(self):
         if not self._allowed():
             return

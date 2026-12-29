@@ -15,6 +15,7 @@ book, a sheet of twenty at a go. Two kinds are built from her cards:
         book's crossword, without the grid.
 """
 
+import functools
 import json
 import random
 import re
@@ -74,9 +75,14 @@ def _forms(term: str, verbs: dict) -> list[str]:
     return sorted(forms, key=len, reverse=True)
 
 
+@functools.lru_cache(maxsize=4096)
+def _compiled(forms: tuple):
+    return re.compile(r"\b(?:%s)\b" % "|".join(re.escape(f) for f in forms), re.IGNORECASE)
+
+
 def _pattern(term: str, verbs: dict):
-    return re.compile(r"\b(?:%s)\b" % "|".join(re.escape(f) for f in _forms(term, verbs)),
-                      re.IGNORECASE)
+    # Kept between requests: there are more book words than re's own cache holds
+    return _compiled(tuple(_forms(term, verbs)))
 
 
 def _blank(sentence: str, term: str, verbs: dict) -> str | None:
@@ -107,12 +113,16 @@ def _answers() -> dict:
             for row in db.query("SELECT item, typed, state, at FROM book_answers")}
 
 
-def _generated(kind: str) -> list[dict]:
+def _sources() -> tuple:
+    """What the drills are built from: the words, their cards, the verb forms."""
+    terms = _terms()
+    return terms, _cards(terms), irregular.forms()
+
+
+def _generated(kind: str, sources: tuple | None = None) -> list[dict]:
     """The drills built from her cards, for every book word that has one. A
     word with no sentence to cut it from, or no definition, is skipped."""
-    verbs = irregular.forms()
-    terms = _terms()
-    cards = _cards(terms)
+    terms, cards, verbs = sources or _sources()
     items = []
     for term, number in terms.items():
         card = cards.get(term)
@@ -145,9 +155,12 @@ def _stored(kind: str) -> list[dict]:
                 "WHERE kind = ? ORDER BY unit, position", (kind,))]
 
 
-def _all(kind: str) -> list[dict]:
-    items = _generated(kind) if kind in GENERATED else _stored(kind)
-    done = _answers()
+def _all(kind: str, sources: tuple | None = None, done: dict | None = None) -> list[dict]:
+    """Every item of one kind with its answer. The overview goes through all the
+    kinds, so it reads what they share once and passes it in."""
+    items = _generated(kind, sources) if kind in GENERATED else _stored(kind)
+    if done is None:
+        done = _answers()
     for item in items:
         item["given"] = done.get(item["id"])
     return items
@@ -161,9 +174,10 @@ def _tally(items: list[dict]) -> dict:
 
 def overview() -> dict:
     """Each kind of exercise, with how far she has got through all of it."""
-    terms = _terms()
-    return {"kinds": {kind: _tally(_all(kind)) for kind in KINDS},
-            "words": len(terms), "have": len(_cards(terms))}
+    sources, done = _sources(), _answers()
+    terms, cards, _ = sources
+    return {"kinds": {kind: _tally(_all(kind, sources, done)) for kind in KINDS},
+            "words": len(terms), "have": len(cards)}
 
 
 SHEET = 20

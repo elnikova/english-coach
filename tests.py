@@ -879,6 +879,130 @@ def test_quiz():
     check("the options do not repeat",
           all(len(set(q["options"])) == len(q["options"]) for q in questions))
 
+    import web
+    drawn = [f"quizword{n}" for n in range(30)]
+    for term in drawn:
+        db.add_word(card(term, translation_uk=f"переклад {term}"))
+    db.add_word(card("quizstub", translation_uk="без прикладів", examples=[]))
+    read_all, db.list_words = db.list_words, lambda: check("a quiz does not read every card", False) or []
+    try:
+        for kind in ("choice", "gap"):
+            check(f"a full {kind} quiz comes from the drawn cards alone",
+                  len(web.quiz({"kind": kind})["questions"]) == web.QUIZ_SIZE)
+    finally:
+        db.list_words = read_all
+    check("cards without examples stay out of a gap quiz",
+          "quizstub" not in [w["term"] for w in db.random_words(10000, complete_only=True)]
+          and "quizstub" in [w["term"] for w in db.random_words(10000)])
+    draw, db.random_words = db.random_words, lambda *a, **k: []
+    try:
+        check("an unlucky draw falls back to the whole vocabulary",
+              len(web.quiz({"kind": "choice"})["questions"]) == web.QUIZ_SIZE)
+    finally:
+        db.random_words = draw
+    for term in drawn + ["quizstub"]:
+        db.delete_word(db.find_word(term)["id"])
+
+
+def test_one_connection():
+    print("\nOne connection for one request")
+    opened, real = [], db.connect
+    def counting():
+        opened.append(threading.get_ident())
+        return real()
+    db.connect = counting
+    try:
+        with db.session():
+            check("a session opens nothing until it is needed", not opened)
+            db.query("SELECT 1")
+            with db.session():
+                db.query("SELECT 1")
+            word_id = db.add_word(card("sessionword"))
+            check("everything inside goes over one connection", len(opened) == 1, str(len(opened)))
+            conn = real()
+            seen = conn.execute("SELECT 1 FROM words WHERE id = ?", (word_id,)).fetchone()
+            conn.close()
+            check("a write is saved at once, not when the session ends", bool(seen))
+            try:
+                db.execute("INSERT INTO words (id, term) VALUES (?, 'x')", (word_id,))
+            except sqlite3.IntegrityError:
+                pass
+            check("a failed write leaves the connection usable",
+                  db.find_word("sessionword") is not None)
+            other = threading.Thread(target=lambda: db.query("SELECT 1"))
+            other.start(); other.join()
+            check("another thread does not share it", len(set(opened)) == 2)
+            home = db.DB
+            try:
+                db.use(SANDBOX / "elsewhere" / "coach.db")
+                check("moving to another file mid-session moves the queries too",
+                      db.query("SELECT name FROM sqlite_master") == [])
+            finally:
+                db.use(home)
+            check("and back again", db.find_word("sessionword") is not None)
+        before = len(opened)
+        db.query("SELECT 1"); db.query("SELECT 1")
+        check("outside a session every call has its own", len(opened) == before + 2)
+    finally:
+        db.connect = real
+
+    collection = db.add_collection("session set")
+    db.set_word_collection(word_id, collection, True)
+    check("a single card knows its collections",
+          db.get_word(word_id)["collections"] == [collection])
+    few, db.FEW_WORDS = db.FEW_WORDS, 0
+    try:
+        check("and a long list finds the same ones",
+              next(w for w in db.list_words() if w["id"] == word_id)["collections"] == [collection])
+    finally:
+        db.FEW_WORDS = few
+    check("no cards, no lookup trouble", db._with_collections([]) == [])
+    db.delete_collection(collection)
+    db.delete_word(word_id)
+
+
+def test_cards_open_lazily():
+    """A card in the list is only its line; the rest is built when it opens."""
+    print("\nThe inside of a card is built on opening")
+    node = shutil.which("node")
+    if not node:
+        print("  skip node is not installed")
+        return
+    page = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    code = (page[page.index("function refreshCard("):page.index("/** Clear the filters, open")]
+            + page[page.index("function wordCard("):page.index("/** The card's examples; the form for your own")])
+    script = """
+let built = 0;
+function h(tag, attrs, ...children) {
+  const on = Object.fromEntries(Object.entries(attrs || {}).filter(([k]) => k.startsWith('on')));
+  return {tag, on, open: false, children: children.flat().filter(Boolean),
+          append(child) { this.children.push(child); }, replaceWith() {}};
+}
+const meta = {categories: [], levels: []};
+const termEditor = () => [], starButton = () => null, speakButton = () => null, relatedBlock = () => null,
+      enrichBlock = () => null, noteBox = () => null, collectionsBlock = () => null;
+const exampleBox = (w) => { built++; return h('p', null, w.note); };
+""" + code + """
+const w = {term: 'word', examples: [], translation: 'слово'}, out = {};
+const a = wordCard(w); out.closed = [a.children.length, built];
+a.children[0].on.onclick(); a.on.ontoggle(); out.opened = [a.children.length, built];
+const b = wordCard(w); b.openCard(); out.code = [b.open, b.children.length];
+const c = refreshCard(b, w); out.redrawnOpen = [c.open, c.children.length];
+const d = refreshCard(wordCard(w), w); out.redrawnClosed = [d.open, d.children.length];
+console.log(JSON.stringify(out));
+"""
+    run = subprocess.run([node, "-"], input=script, capture_output=True, text=True,
+                         encoding="utf-8", timeout=30)
+    check("the card runs outside the page", run.returncode == 0, run.stderr[-600:])
+    if run.returncode:
+        return
+    out = json.loads(run.stdout)
+    check("a closed card is only its line", out["closed"] == [1, 0], str(out))
+    check("a click builds the inside, once", out["opened"] == [2, 1], str(out))
+    check("a card opened by the app is filled too", out["code"] == [True, 2], str(out))
+    check("redrawing an open card keeps it open and filled", out["redrawnOpen"] == [True, 2], str(out))
+    check("redrawing a closed one builds nothing", out["redrawnClosed"] == [False, 1], str(out))
+
 
 # ---------- API ----------
 
@@ -1117,6 +1241,15 @@ wordLetter = 'T'; foundLetter = 'F'; out.turned = [turnToWord('mosque'), wordLet
 turnToWord('a bit'); out.article = wordLetter;
 hidden = true; wordLetter = 'T'; foundLetter = 'F';
 out.hidden = [turnToWord('mosque'), wordLetter, foundLetter, drawn];
+const run = {term: 'run', translation: 'бігти', definition: 'To move Fast', note: 'from the gym',
+             examples: [{en: 'He is late.', uk: 'Він спізнюється.'}]};
+out.word = ['', 'ru', 'біг', 'fast'].map((q) => matchesWord(run, q));
+out.inside = ['fast', 'gym', 'late', 'спізн', 'zebra', 'he', ''].map((q) => matchesInside(run, q));
+out.bare = [matchesWord({term: 'x', translation: null}, 'abc'), matchesInside({term: 'x'}, 'abc')];
+out.odd = ['text', [null], [{en: 5}], {}].map((examples) => matchesInside({term: 'x', examples, note: 7}, 'abc'));
+out.oddFound = matchesInside({term: 'x', examples: [null, {en: 'the abc'}]}, 'abc');
+out.lines = [insideLine(1, 1, '', true), insideLine(101, 101, '', true), insideLine(3, 30, 'M', true),
+             insideLine(0, 1, 'D', true), insideLine(120, 8986, 'A', false)];
 hidden = false; wordPos = 'verb'; $('f-search').value = 'xyz'; $('f-status').value = 'study';
 revealWord('mosque'); out.revealed = [wordLetter, foundLetter, wordPos, $('f-search').value, $('f-status').value];
 console.log(JSON.stringify(out));
@@ -1143,6 +1276,25 @@ console.log(JSON.stringify(out));
           out["counts"][1] == "10 of 15 cards, under M · click M again to see them all", str(out["counts"]))
     check("and what to do when a search finds too much",
           out["counts"][5] == "94 of 1398 cards, under A · pick a letter or type more", str(out["counts"]))
+    check("a search reads the word and its translation",
+          out["word"] == [True, True, True, False], str(out["word"]))
+    check("and the definition, the note and both sides of an example, from three letters on",
+          out["inside"] == [True, True, True, True, False, False, False], str(out["inside"]))
+    check("a card with nothing inside is no trouble", out["bare"] == [False, False], str(out["bare"]))
+    check("examples of a wrong shape do not stop the search",
+          out["odd"] == [False] * 4 and out["oddFound"] is True, str(out["odd"]))
+    check("the second line counts what was found inside",
+          out["lines"][:2] == ["In definitions, examples and notes: 1 card",
+                           "In definitions, examples and notes: 101 cards"
+                           " · the first 100 are here, type more to narrow it"], str(out["lines"]))
+    check("and under one letter says how many there are in all, and how to see them",
+          out["lines"][2:4] == ["In definitions, examples and notes: 3 of 30 cards, under M"
+                                " · click M again to see them all",
+                                "In definitions, examples and notes: 0 of 1 card, under D"
+                                " · click D again to see them all"], str(out["lines"]))
+    check("a click on the letter is not offered when it would not widen the list",
+          out["lines"][4] == "In definitions, examples and notes: 120 of 8986 cards, under A"
+                             " · the first 100 are here, type more to narrow it", str(out["lines"]))
     check("the list turns to a word's letter", out["turned"] == [True, "M", ""], str(out))
     check("reading past the article", out["article"] == "B", str(out))
     check("and turns back when another filter hides the word",
@@ -1328,7 +1480,11 @@ def test_book_exercises():
               all(len(i["options"]) >= 3 for i in book.sheet("pick2")["items"]))
 
         book.save_answer(1, "gap", item["id"], "appletree", "right")
-        tally = book.overview()["kinds"]["gap"]
+        shown, counts = book.overview(), {}
+        for kind in book.KINDS:
+            counts[kind] = book._tally(book._all(kind))
+        check("the first screen counts each kind as its own sheet does", shown["kinds"] == counts)
+        tally = shown["kinds"]["gap"]
         check("the first screen counts the answer",
               tally["answered"] == 1 and tally["right"] == 1, str(tally))
         book.save_answer(1, "gap", item["id"], "appletre", "wrong")
@@ -2332,6 +2488,8 @@ def main():
         test_collections()
         test_backup_export()
         test_quiz()
+        test_one_connection()
+        test_cards_open_lazily()
         test_api()
         test_session_deck()
         test_warmup()
